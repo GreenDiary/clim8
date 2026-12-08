@@ -1,0 +1,576 @@
+#![windows_subsystem = "windows"]
+
+mod http;
+mod icons;
+mod location;
+mod models;
+mod settings;
+mod startup;
+mod tray;
+mod ui;
+mod weather;
+
+use crate::location::{DeviceLocation, LocationError};
+use crate::models::{AppSettings, WeatherSnapshot};
+use crate::tray::{TrayIcon, WM_TRAY_ICON};
+use crate::ui::settings_card::{
+    show_settings_window, update_settings_window, WM_SETTINGS_CLOSED,
+    WM_SETTINGS_REFRESH_LOCATION, WM_SETTINGS_REFRESH_WEATHER, WM_SETTINGS_TOGGLE_STARTUP,
+    WM_SETTINGS_TOGGLE_UNITS,
+};
+use crate::ui::tray_menu::{
+    show_tray_menu, WM_CMD_OPEN_SETTINGS, WM_CMD_OPEN_WEATHER, WM_CMD_QUIT, WM_MENU_CLOSED,
+};
+use crate::ui::weather_card::{
+    show_weather_window, update_weather_window, window_position, WM_CARD_CLOSED, WM_CARD_REFRESH,
+    WM_CARD_TOGGLE_UNITS,
+};
+use crate::weather::WeatherError;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct2D::ID2D1Factory;
+use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA,
+    HWND_MESSAGE, MSG, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WINDOW_EX_STYLE, WINDOW_STYLE,
+};
+
+const WM_LOCATION_DONE: u32 = WM_APP + 40;
+const WM_WEATHER_DONE: u32 = WM_APP + 41;
+const SINGLE_CLICK_TIMER_ID: usize = 1;
+
+struct AppController {
+    host_hwnd: HWND,
+    d2d: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    settings: AppSettings,
+    weather_hwnd: Option<HWND>,
+    settings_hwnd: Option<HWND>,
+    menu_hwnd: Option<HWND>,
+    saved_card_pos: Option<(i32, i32)>,
+    single_click_pending: bool,
+    location_in_progress: bool,
+    weather_in_progress: bool,
+    location_result: Arc<Mutex<Option<(Result<DeviceLocation, LocationError>, bool)>>>,
+    weather_result: Arc<Mutex<Option<Result<WeatherSnapshot, WeatherError>>>>,
+}
+
+impl AppController {
+    fn close_menu(&mut self) {
+        if let Some(h) = self.menu_hwnd.take() {
+            unsafe {
+                let _ = DestroyWindow(h);
+            }
+        }
+    }
+
+    fn close_settings(&mut self) {
+        if let Some(h) = self.settings_hwnd.take() {
+            unsafe {
+                let _ = DestroyWindow(h);
+            }
+        }
+    }
+
+    fn close_weather(&mut self) {
+        if let Some(h) = self.weather_hwnd.take() {
+            self.saved_card_pos = window_position(h);
+            unsafe {
+                let _ = DestroyWindow(h);
+            }
+        }
+    }
+
+    fn trim_if_idle(&self) {
+        if self.weather_hwnd.is_none() && self.settings_hwnd.is_none() && self.menu_hwnd.is_none() {
+            ui::trim_working_set();
+        }
+    }
+
+    fn show_tray_menu(&mut self) {
+        self.close_menu();
+        let pt = ui::cursor_pos();
+        self.menu_hwnd = show_tray_menu(
+            self.host_hwnd,
+            pt,
+            self.d2d.clone(),
+            self.dwrite.clone(),
+        );
+    }
+
+    fn show_weather(&mut self, trigger_location: bool) {
+        self.close_menu();
+        self.close_settings();
+
+        if let Some(hwnd) = self.weather_hwnd {
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        } else {
+            self.weather_hwnd = show_weather_window(
+                self.host_hwnd,
+                &self.settings,
+                self.saved_card_pos,
+                self.d2d.clone(),
+                self.dwrite.clone(),
+            );
+        }
+
+        self.refresh_weather_if_stale();
+        if trigger_location && !self.settings.has_device_location {
+            self.start_location_lookup(false);
+        }
+    }
+
+    fn show_settings(&mut self) {
+        self.close_menu();
+        self.close_weather();
+
+        if let Some(hwnd) = self.settings_hwnd {
+            update_settings_window(hwnd, &self.settings);
+            unsafe {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        } else {
+            self.settings_hwnd = show_settings_window(
+                self.host_hwnd,
+                &self.settings,
+                self.d2d.clone(),
+                self.dwrite.clone(),
+            );
+        }
+    }
+
+    fn refresh_weather_if_stale(&mut self) {
+        if !self.settings.has_device_location {
+            if let Some(h) = self.weather_hwnd {
+                update_weather_window(
+                    h,
+                    &self.settings,
+                    Some("Allow device location to load weather".into()),
+                );
+            }
+            return;
+        }
+
+        let is_fresh = self
+            .settings
+            .cached_weather
+            .is_some()
+            && self
+                .settings
+                .cached_weather_at
+                .as_deref()
+                .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+                .map(|ts| (OffsetDateTime::now_utc() - ts).whole_minutes() < 10)
+                .unwrap_or(false);
+
+        if !is_fresh {
+            self.start_weather_refresh();
+        }
+    }
+
+    fn start_location_lookup(&mut self, open_settings_if_denied: bool) {
+        if self.location_in_progress {
+            return;
+        }
+        self.location_in_progress = true;
+        if let Some(h) = self.weather_hwnd {
+            update_weather_window(h, &self.settings, Some("Requesting device location…".into()));
+        }
+
+        let host_raw = self.host_hwnd.0 as usize;
+        let slot = Arc::clone(&self.location_result);
+        thread::spawn(move || {
+            let res = location::get_current_location();
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some((res, open_settings_if_denied));
+            }
+            unsafe {
+                let host = HWND(host_raw as *mut std::ffi::c_void);
+                let _ = PostMessageW(host, WM_LOCATION_DONE, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn on_location_done(&mut self) {
+        self.location_in_progress = false;
+        let payload = self
+            .location_result
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some((res, open_if_denied)) = payload else {
+            return;
+        };
+
+        match res {
+            Ok(loc) => {
+                let moved = !self.settings.has_device_location
+                    || (loc.latitude - self.settings.latitude).abs() > 0.01
+                    || (loc.longitude - self.settings.longitude).abs() > 0.01;
+                self.settings.city = loc.display_name;
+                self.settings.latitude = loc.latitude;
+                self.settings.longitude = loc.longitude;
+                self.settings.has_device_location = true;
+                if moved {
+                    self.settings.cached_weather = None;
+                    self.settings.cached_weather_at = None;
+                }
+                settings::save(&self.settings);
+
+                if let Some(sh) = self.settings_hwnd {
+                    update_settings_window(sh, &self.settings);
+                }
+                if let Some(wh) = self.weather_hwnd {
+                    update_weather_window(
+                        wh,
+                        &self.settings,
+                        Some("Location updated · loading weather".into()),
+                    );
+                    self.start_weather_refresh();
+                }
+            }
+            Err(LocationError::AccessDenied) => {
+                if let Some(wh) = self.weather_hwnd {
+                    update_weather_window(
+                        wh,
+                        &self.settings,
+                        Some("Allow location in Windows Settings, then refresh".into()),
+                    );
+                }
+                if open_if_denied {
+                    location::open_windows_location_settings();
+                }
+            }
+            Err(LocationError::Unavailable(_)) => {
+                if let Some(wh) = self.weather_hwnd {
+                    update_weather_window(
+                        wh,
+                        &self.settings,
+                        Some("Device location unavailable · try again in Settings".into()),
+                    );
+                }
+            }
+        }
+    }
+
+    fn start_weather_refresh(&mut self) {
+        if self.weather_in_progress || !self.settings.has_device_location {
+            return;
+        }
+        self.weather_in_progress = true;
+        if let Some(wh) = self.weather_hwnd {
+            update_weather_window(wh, &self.settings, Some("Updating weather…".into()));
+        }
+
+        let lat = self.settings.latitude;
+        let lon = self.settings.longitude;
+        let imperial = self.settings.is_imperial;
+        let host_raw = self.host_hwnd.0 as usize;
+        let slot = Arc::clone(&self.weather_result);
+
+        thread::spawn(move || {
+            let res = weather::fetch_weather(lat, lon, imperial);
+            if let Ok(ref snapshot) = res {
+                icons::prefetch_snapshot_icons(snapshot);
+            }
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(res);
+            }
+            unsafe {
+                let host = HWND(host_raw as *mut std::ffi::c_void);
+                let _ = PostMessageW(host, WM_WEATHER_DONE, WPARAM(0), LPARAM(0));
+            }
+        });
+    }
+
+    fn on_weather_done(&mut self) {
+        self.weather_in_progress = false;
+        let payload = self.weather_result.lock().ok().and_then(|mut g| g.take());
+        let Some(res) = payload else {
+            return;
+        };
+
+        match res {
+            Ok(snapshot) => {
+                self.settings.cached_weather = Some(snapshot);
+                self.settings.cached_weather_at =
+                    OffsetDateTime::now_utc().format(&Rfc3339).ok();
+                settings::save(&self.settings);
+                if let Some(wh) = self.weather_hwnd {
+                    update_weather_window(wh, &self.settings, None);
+                }
+            }
+            Err(WeatherError::MissingApiKey(msg)) => {
+                if let Some(wh) = self.weather_hwnd {
+                    update_weather_window(wh, &self.settings, Some(msg));
+                }
+            }
+            Err(WeatherError::Network(_)) => {
+                let status = if self.settings.cached_weather.is_some() {
+                    "Offline · saved forecast".to_string()
+                } else {
+                    "Check your connection and refresh".to_string()
+                };
+                if let Some(wh) = self.weather_hwnd {
+                    update_weather_window(wh, &self.settings, Some(status));
+                }
+            }
+        }
+    }
+
+    fn toggle_units(&mut self) {
+        self.settings.is_imperial = !self.settings.is_imperial;
+        settings::save(&self.settings);
+        if let Some(sh) = self.settings_hwnd {
+            update_settings_window(sh, &self.settings);
+        }
+        if let Some(wh) = self.weather_hwnd {
+            update_weather_window(wh, &self.settings, None);
+            self.start_weather_refresh();
+        }
+    }
+
+    fn toggle_startup(&mut self) {
+        let target = !self.settings.start_with_windows;
+        if startup::set_enabled(target).is_ok() {
+            self.settings.start_with_windows = target;
+            settings::save(&self.settings);
+            if let Some(sh) = self.settings_hwnd {
+                update_settings_window(sh, &self.settings);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppController;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app = &mut *ptr;
+
+    match msg {
+        WM_TRAY_ICON => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            match event {
+                WM_RBUTTONUP | WM_LBUTTONDBLCLK => {
+                    let _ = KillTimer(hwnd, SINGLE_CLICK_TIMER_ID);
+                    app.single_click_pending = false;
+                    app.show_tray_menu();
+                }
+                WM_LBUTTONUP => {
+                    if app.single_click_pending {
+                        let _ = KillTimer(hwnd, SINGLE_CLICK_TIMER_ID);
+                        app.single_click_pending = false;
+                        app.show_tray_menu();
+                    } else {
+                        app.single_click_pending = true;
+                        let delay = GetDoubleClickTime().max(300);
+                        let _ = SetTimer(hwnd, SINGLE_CLICK_TIMER_ID, delay, None);
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == SINGLE_CLICK_TIMER_ID {
+                let _ = KillTimer(hwnd, SINGLE_CLICK_TIMER_ID);
+                app.single_click_pending = false;
+                app.show_weather(true);
+            }
+            LRESULT(0)
+        }
+        WM_CMD_OPEN_WEATHER => {
+            app.show_weather(true);
+            LRESULT(0)
+        }
+        WM_CMD_OPEN_SETTINGS => {
+            app.show_settings();
+            LRESULT(0)
+        }
+        WM_CMD_QUIT => {
+            app.close_menu();
+            app.close_settings();
+            app.close_weather();
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        WM_MENU_CLOSED => {
+            app.menu_hwnd = None;
+            app.trim_if_idle();
+            LRESULT(0)
+        }
+        WM_SETTINGS_CLOSED => {
+            app.settings_hwnd = None;
+            app.trim_if_idle();
+            LRESULT(0)
+        }
+        WM_CARD_CLOSED => {
+            if let Some(h) = app.weather_hwnd.take() {
+                app.saved_card_pos = window_position(h);
+            }
+            app.trim_if_idle();
+            LRESULT(0)
+        }
+        WM_CARD_REFRESH => {
+            app.start_weather_refresh();
+            LRESULT(0)
+        }
+        WM_CARD_TOGGLE_UNITS | WM_SETTINGS_TOGGLE_UNITS => {
+            app.toggle_units();
+            LRESULT(0)
+        }
+        WM_SETTINGS_TOGGLE_STARTUP => {
+            app.toggle_startup();
+            LRESULT(0)
+        }
+        WM_SETTINGS_REFRESH_LOCATION => {
+            app.close_settings();
+            app.show_weather(false);
+            app.start_location_lookup(true);
+            LRESULT(0)
+        }
+        WM_SETTINGS_REFRESH_WEATHER => {
+            app.close_settings();
+            app.show_weather(true);
+            app.start_weather_refresh();
+            LRESULT(0)
+        }
+        WM_LOCATION_DONE => {
+            app.on_location_done();
+            LRESULT(0)
+        }
+        WM_WEATHER_DONE => {
+            app.on_weather_done();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn main() {
+    unsafe {
+        // Single-instance guard so Clim8 never spawns duplicate tray icons
+        let mutex = CreateMutexW(None, true, w!("Local\\GreenDiary_Clim8_SingleInstance"));
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if let Ok(h) = mutex {
+                let _ = CloseHandle(h);
+            }
+            return;
+        }
+
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let is_first_run = !settings::exists();
+        let mut cfg = settings::load();
+        if is_first_run {
+            cfg.start_with_windows = startup::set_enabled(true).is_ok();
+            settings::save(&cfg);
+        } else if cfg.start_with_windows && startup::set_enabled(true).is_err() {
+            cfg.start_with_windows = false;
+            settings::save(&cfg);
+        }
+
+        let Some(d2d) = ui::create_d2d_factory() else {
+            CoUninitialize();
+            return;
+        };
+        let Some(dwrite) = ui::create_dwrite_factory() else {
+            CoUninitialize();
+            return;
+        };
+
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            CoUninitialize();
+            return;
+        };
+        let host_class = w!("Clim8MessageHostClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(host_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: host_class,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+
+        let Ok(host_hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            host_class,
+            w!("Clim8Host"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            HWND_MESSAGE,
+            None,
+            hinst,
+            None,
+        ) else {
+            CoUninitialize();
+            return;
+        };
+
+        let controller = Box::new(AppController {
+            host_hwnd,
+            d2d,
+            dwrite,
+            settings: cfg,
+            weather_hwnd: None,
+            settings_hwnd: None,
+            menu_hwnd: None,
+            saved_card_pos: None,
+            single_click_pending: false,
+            location_in_progress: false,
+            weather_in_progress: false,
+            location_result: Arc::new(Mutex::new(None)),
+            weather_result: Arc::new(Mutex::new(None)),
+        });
+        let controller_ptr = Box::into_raw(controller);
+        SetWindowLongPtrW(host_hwnd, GWLP_USERDATA, controller_ptr as isize);
+
+        let _tray = TrayIcon::create(host_hwnd);
+
+        let is_background = std::env::args().any(|a| a.eq_ignore_ascii_case("--background"));
+        if !is_background {
+            (*controller_ptr).show_weather(true);
+        } else {
+            ui::trim_working_set();
+        }
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        drop(_tray);
+        SetWindowLongPtrW(host_hwnd, GWLP_USERDATA, 0);
+        let _ = Box::from_raw(controller_ptr);
+        let _ = DestroyWindow(host_hwnd);
+
+        if let Ok(h) = mutex {
+            let _ = CloseHandle(h);
+        }
+        CoUninitialize();
+    }
+}
