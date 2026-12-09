@@ -1,4 +1,4 @@
-# clim8 for Windows (`v2.1.1`)
+# clim8 for Windows (`v2.1.2`)
 
 An ultra-lightweight native Windows system-tray weather card written in **Rust** (`Win32` + `Direct2D` + `DirectWrite` + `WIC` + `WinHTTP` + `WinRT Geolocation`), powered by the [Google Weather API](https://developers.google.com/maps/documentation/weather).
 
@@ -16,7 +16,7 @@ Zero external runtimes, zero WebView/Chromium overhead, and a self-contained foo
 | :---: | :---: |
 | ![Clim8 Task Manager RAM](assets/screenshots/task-manager-ram.png) | ![Clim8 Packaged Size](assets/screenshots/binary-size.png) |
 
-| Metric | v1.0 (C# / .NET 10 WPF) | v2.1.1 (Native Rust) |
+| Metric | v1.0 (C# / .NET 10 WPF) | v2.1.x (Native Rust) |
 | --- | --- | --- |
 | **Active RAM** | 50–60 MB | **~5.3 MB** |
 | **Idle CPU** | 0% | **0%** |
@@ -25,11 +25,11 @@ Zero external runtimes, zero WebView/Chromium overhead, and a self-contained foo
 
 ## Quick Install (Windows x64)
 
-Download **`Clim8-Setup-v2.1.1.exe`** (or the standalone portable **`Clim8.exe`**) from the [Releases](https://github.com/GreenDiary/clim8/releases) page. No runtime needs to be installed and no administrator privileges are required.
+Download **`Clim8-Setup-v2.1.2.exe`** (or the standalone portable **`Clim8.exe`**) from the [Releases](https://github.com/GreenDiary/clim8/releases) page. No runtime needs to be installed and no administrator privileges are required.
 
 - **Install location**: `%LOCALAPPDATA%\Programs\Clim8` with a Start Menu shortcut and optional Desktop shortcut.
 - **API key page**: Paste your Google Weather API key during setup to save it to your Windows account as `CLIM8_GOOGLE_WEATHER_API_KEY`.
-- **Silent install**: Run `Clim8-Setup-v2.1.1.exe /S`.
+- **Silent install**: Run `Clim8-Setup-v2.1.2.exe /S`.
 - **Clean upgrades & uninstall**: Automatically stops any running tray instance before upgrading or uninstalling, removes the Windows startup entry on uninstall, and asks before deleting `%LOCALAPPDATA%\Clim8`.
 
 ## API Key Setup
@@ -49,15 +49,15 @@ Restrict your key to the **Weather API** in Google Cloud Console.
 - **Single-click tray icon**: Opens the weather card.
 - **Right-click or double-click tray icon**: Opens the compact **Open clim8 / Settings / Quit** menu.
 - **Drag background**: Moves the weather card and remembers its position.
-- **Click condition/temperature** (e.g., `Clear 16°C`): Toggles between **°C** and **°F**.
+- **Click temperature / condition** (e.g., `23°C Sunny`): Toggles between **°C** and **°F**.
 - **Click city name**: Refreshes weather immediately.
 - **Settings panel**: Refresh device location, switch temperature units, toggle **Dark / Light mode**, toggle **Start with Windows**, or trigger a manual refresh.
 - **Location name**: Uses Windows Geolocation (`CivicAddress`) with automatic reverse-geocoding fallback so the card displays your real city name.
 - **Smart caching & zero idle polling**:
-  - **Tray idle (card closed)**: Stops all timers and trims working set—zero background API polling.
+  - **Tray idle (card closed)**: Releases Direct2D/DirectWrite factories, calls `CoFreeUnusedLibraries`, and trims the working set—zero background API polling.
   - **On open**: Uses cached weather from `%LOCALAPPDATA%\Clim8\settings.json` with **0 API calls** if under **10 minutes** old; refreshes automatically if stale.
   - **While open**: Refreshes automatically every **15 minutes** (2 API calls per refresh: `currentConditions:lookup` + `forecast/days:lookup?days=7&pageSize=7`).
-  - **Google Weather icons**: Downloads official dark/light PNG icons once into `%LOCALAPPDATA%\Clim8\icon-cache\` and applies Google/Pixel Weather's blue-purple crescent moon tint for nighttime skies.
+  - **Google Weather icons**: Downloads official dark/light PNG icons once into `%LOCALAPPDATA%\Clim8\icon-cache\` and caches decoded Direct2D bitmaps per open window with Google/Pixel Weather's blue-purple crescent moon tint for nighttime skies.
 
 ## Building from Source
 
@@ -70,6 +70,14 @@ cargo build --release --target x86_64-pc-windows-msvc
 The stripped, LTO-optimized executable is built at `target\x86_64-pc-windows-msvc\release\Clim8.exe`. Pushing a `v*` tag triggers `.github/workflows/release.yml` to compile `Clim8.exe`, build the NSIS installer, and publish a GitHub Release automatically.
 
 ## Changelog
+
+### `v2.1.2`
+- **Glanceable temperature hierarchy**: Enlarged the current temperature (`29px` Bold) and placed it first beside a smaller weather condition label (`14.5px`) so peripheral vision catches the temperature immediately.
+- **Long-text auto-fit & ellipsis safeguards**: Added automatic font-size stepping (`14.5 → 13.0 → 11.5px`) plus single-line DirectWrite ellipsis (`…`) trimming for long weather descriptions and long city names (on both the weather card and Settings panel).
+- **Flat long-term RAM (fixed 5 MB → 25 MB creep)**:
+  - Reused a single per-window `LayeredSurface` (GDI DIB + `ID2D1DCRenderTarget`), a single `IWICImagingFactory`, and cached `ID2D1Bitmap` icons across hover/click repaints instead of reallocating and re-decoding 8 PNGs from disk on every mouse move.
+  - Fixed a GDI `HICON` handle leak by registering window classes once via `std::sync::Once`.
+  - Lazily initialized and released `ID2D1Factory` / `IDWriteFactory` when tray-idle and invoked `CoFreeUnusedLibraries()` + working-set trim after background weather/location refreshes.
 
 ### `v2.1.1`
 - **Tighter text-fitted hover pills**: Dynamically measured `Clear 16°C` and location hit/hover regions using DirectWrite (`IDWriteTextLayout::GetMetrics`) to eliminate excess right-side padding.

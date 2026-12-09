@@ -28,6 +28,10 @@ pub fn icon_cache_dir() -> PathBuf {
     settings::app_data_dir().join("icon-cache")
 }
 
+pub fn create_wic_factory() -> Option<IWICImagingFactory> {
+    unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() }
+}
+
 fn icon_slug(icon_base_uri: &str) -> Option<String> {
     let trimmed = icon_base_uri.trim();
     if trimmed.is_empty() {
@@ -101,12 +105,17 @@ pub fn prefetch_snapshot_icons(snapshot: &WeatherSnapshot) {
     }
 }
 
-/// Decodes raw PNG bytes into a Direct2D `ID2D1Bitmap` using Windows Imaging Component (WIC).
-pub fn load_png_bitmap(target: &ID2D1RenderTarget, png_bytes: &[u8]) -> Option<ID2D1Bitmap> {
-    load_png_bitmap_internal(target, png_bytes, false)
+/// Decodes raw PNG bytes into a Direct2D `ID2D1Bitmap` using a reusable WIC factory.
+pub fn load_png_bitmap(
+    wic: &IWICImagingFactory,
+    target: &ID2D1RenderTarget,
+    png_bytes: &[u8],
+) -> Option<ID2D1Bitmap> {
+    load_png_bitmap_internal(wic, target, png_bytes, false)
 }
 
 pub fn load_cached_weather_icon(
+    wic: &IWICImagingFactory,
     target: &ID2D1RenderTarget,
     icon_base_uri: &str,
     dark_mode: bool,
@@ -116,17 +125,16 @@ pub fn load_cached_weather_icon(
         .or_else(|| cache_path_for_uri(icon_base_uri, !dark_mode))?;
     let bytes = fs::read(path).ok()?;
     let tint_moon = is_night_moon_icon(icon_base_uri, is_night);
-    load_png_bitmap_internal(target, &bytes, tint_moon)
+    load_png_bitmap_internal(wic, target, &bytes, tint_moon)
 }
 
 fn load_png_bitmap_internal(
+    factory: &IWICImagingFactory,
     target: &ID2D1RenderTarget,
     png_bytes: &[u8],
     recolor_yellow_moon_to_blue_purple: bool,
 ) -> Option<ID2D1Bitmap> {
     unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let stream = factory.CreateStream().ok()?;
         stream.InitializeFromMemory(png_bytes).ok()?;
         let decoder = factory

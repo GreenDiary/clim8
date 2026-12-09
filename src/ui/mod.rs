@@ -2,26 +2,29 @@ pub mod settings_card;
 pub mod tray_menu;
 pub mod weather_card;
 
-use windows::core::{w, Interface};
+use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FEATURE_LEVEL_DEFAULT,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_METRICS,
+    DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_METRICS, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW,
     MonitorFromPoint, ReleaseDC, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -143,6 +146,172 @@ impl DipRect {
     }
 }
 
+/// Reusable per-window layered GDI DIB + Direct2D DC render target.
+/// Reusing a single surface across hover/click repaints avoids allocating a new
+/// DIB section and Direct2D render target on every mouse move and keeps RAM flat.
+pub struct LayeredSurface {
+    dc_target: Option<ID2D1DCRenderTarget>,
+    mem_dc: HDC,
+    dib: HBITMAP,
+    old_obj: HGDIOBJ,
+    px_w: i32,
+    px_h: i32,
+}
+
+impl LayeredSurface {
+    pub fn create(
+        hwnd: HWND,
+        width_dip: f32,
+        height_dip: f32,
+        d2d: &ID2D1Factory,
+    ) -> Option<Self> {
+        let scale = dpi_scale(hwnd);
+        let px_w = (width_dip * scale).round() as i32;
+        let px_h = (height_dip * scale).round() as i32;
+        if px_w <= 0 || px_h <= 0 {
+            return None;
+        }
+
+        unsafe {
+            let screen_dc = GetDC(HWND::default());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            if mem_dc.is_invalid() {
+                return None;
+            }
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: px_w,
+                    biHeight: -px_h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let Ok(dib) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
+                let _ = DeleteDC(mem_dc);
+                return None;
+            };
+            let old_obj = SelectObject(mem_dc, dib);
+
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0 * scale,
+                dpiY: 96.0 * scale,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+            };
+
+            let Ok(dc_target) = d2d.CreateDCRenderTarget(&props) else {
+                SelectObject(mem_dc, old_obj);
+                let _ = DeleteObject(dib);
+                let _ = DeleteDC(mem_dc);
+                return None;
+            };
+
+            let bind_rect = RECT {
+                left: 0,
+                top: 0,
+                right: px_w,
+                bottom: px_h,
+            };
+            if dc_target.BindDC(mem_dc, &bind_rect).is_err() {
+                drop(dc_target);
+                SelectObject(mem_dc, old_obj);
+                let _ = DeleteObject(dib);
+                let _ = DeleteDC(mem_dc);
+                return None;
+            }
+
+            Some(Self {
+                dc_target: Some(dc_target),
+                mem_dc,
+                dib,
+                old_obj,
+                px_w,
+                px_h,
+            })
+        }
+    }
+
+    pub fn matches_size(&self, hwnd: HWND, width_dip: f32, height_dip: f32) -> bool {
+        let scale = dpi_scale(hwnd);
+        let px_w = (width_dip * scale).round() as i32;
+        let px_h = (height_dip * scale).round() as i32;
+        self.px_w == px_w && self.px_h == px_h
+    }
+
+    /// Renders into the cached DIB via Direct2D and presents via `UpdateLayeredWindow`.
+    /// Returns `false` if `EndDraw` failed (e.g. `D2DERR_RECREATE_TARGET`) so callers
+    /// can drop and recreate the surface.
+    pub fn render<F>(&self, hwnd: HWND, draw_fn: F) -> bool
+    where
+        F: FnOnce(&ID2D1RenderTarget),
+    {
+        let Some(ref dc_target) = self.dc_target else {
+            return false;
+        };
+        unsafe {
+            let rt: &ID2D1RenderTarget = dc_target;
+            rt.BeginDraw();
+            rt.Clear(Some(&COL_CLEAR));
+            draw_fn(rt);
+            if rt.EndDraw(None, None).is_err() {
+                return false;
+            }
+
+            let screen_dc = GetDC(HWND::default());
+            let size = SIZE {
+                cx: self.px_w,
+                cy: self.px_h,
+            };
+            let pt_src = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+
+            let _ = UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                None,
+                Some(&size),
+                self.mem_dc,
+                Some(&pt_src),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            true
+        }
+    }
+}
+
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        // Release the Direct2D DC render target before destroying the GDI DC/DIB it is bound to.
+        self.dc_target = None;
+        unsafe {
+            SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(self.dib);
+            let _ = DeleteDC(self.mem_dc);
+        }
+    }
+}
+
 pub fn dpi_scale(hwnd: HWND) -> f32 {
     unsafe {
         let dpi = GetDpiForWindow(hwnd);
@@ -202,6 +371,7 @@ pub fn make_text_format(
     weight: DWRITE_FONT_WEIGHT,
     h_align: DWRITE_TEXT_ALIGNMENT,
     v_align: DWRITE_PARAGRAPH_ALIGNMENT,
+    single_line_ellipsis: bool,
 ) -> Option<IDWriteTextFormat> {
     unsafe {
         let fmt = dwrite
@@ -217,11 +387,22 @@ pub fn make_text_format(
             .ok()?;
         let _ = fmt.SetTextAlignment(h_align);
         let _ = fmt.SetParagraphAlignment(v_align);
+        if single_line_ellipsis {
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            if let Ok(ellipsis) = dwrite.CreateEllipsisTrimmingSign(&fmt) {
+                let trimming = DWRITE_TRIMMING {
+                    granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                    delimiter: 0,
+                    delimiterCount: 0,
+                };
+                let _ = fmt.SetTrimming(&trimming, &ellipsis);
+            }
+        }
         Some(fmt)
     }
 }
 
-
+/// Measures the single-line rendered width of `text` (clamped to `max_width`).
 pub fn measure_text_width(
     dwrite: &IDWriteFactory,
     text: &str,
@@ -236,11 +417,13 @@ pub fn measure_text_width(
             weight,
             windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_LEADING,
             windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            false,
         ) else {
             return (text.chars().count() as f32 * size_dip * 0.55).min(max_width);
         };
+        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let Ok(layout) = dwrite.CreateTextLayout(&wide, &fmt, max_width, size_dip * 2.0) else {
+        let Ok(layout) = dwrite.CreateTextLayout(&wide, &fmt, 4096.0, size_dip * 2.0) else {
             return (text.chars().count() as f32 * size_dip * 0.55).min(max_width);
         };
         let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -250,6 +433,16 @@ pub fn measure_text_width(
             (text.chars().count() as f32 * size_dip * 0.55).min(max_width)
         }
     }
+}
+
+/// Measures the unconstrained single-line width of `text` (used to pick an auto-fit font size).
+pub fn measure_text_unconstrained(
+    dwrite: &IDWriteFactory,
+    text: &str,
+    size_dip: f32,
+    weight: DWRITE_FONT_WEIGHT,
+) -> f32 {
+    measure_text_width(dwrite, text, size_dip, weight, 4096.0)
 }
 
 pub fn draw_text(
@@ -263,8 +456,45 @@ pub fn draw_text(
     h_align: DWRITE_TEXT_ALIGNMENT,
     v_align: DWRITE_PARAGRAPH_ALIGNMENT,
 ) {
+    draw_text_inner(rt, dwrite, text, rect, size_dip, weight, color, h_align, v_align, false);
+}
+
+/// Draws single-line text with automatic DirectWrite ellipsis (`…`) trimming if it overflows `rect`.
+pub fn draw_text_ellipsis(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    text: &str,
+    rect: DipRect,
+    size_dip: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    color: D2D1_COLOR_F,
+    h_align: DWRITE_TEXT_ALIGNMENT,
+    v_align: DWRITE_PARAGRAPH_ALIGNMENT,
+) {
+    draw_text_inner(rt, dwrite, text, rect, size_dip, weight, color, h_align, v_align, true);
+}
+
+fn draw_text_inner(
+    rt: &ID2D1RenderTarget,
+    dwrite: &IDWriteFactory,
+    text: &str,
+    rect: DipRect,
+    size_dip: f32,
+    weight: DWRITE_FONT_WEIGHT,
+    color: D2D1_COLOR_F,
+    h_align: DWRITE_TEXT_ALIGNMENT,
+    v_align: DWRITE_PARAGRAPH_ALIGNMENT,
+    single_line_ellipsis: bool,
+) {
     unsafe {
-        let Some(fmt) = make_text_format(dwrite, size_dip, weight, h_align, v_align) else {
+        let Some(fmt) = make_text_format(
+            dwrite,
+            size_dip,
+            weight,
+            h_align,
+            v_align,
+            single_line_ellipsis,
+        ) else {
             return;
         };
         let Ok(brush) = rt.CreateSolidColorBrush(&color, None) else {
@@ -355,7 +585,7 @@ pub fn draw_sun_event_icon(
             1.2,
             None,
         );
-        // Sun dome (clipped visually above horizon by drawing small ellipse)
+        // Sun dome
         rt.DrawEllipse(
             &D2D1_ELLIPSE {
                 point: D2D_POINT_2F {
@@ -594,103 +824,5 @@ pub fn draw_theme_badge_icon(rt: &ID2D1RenderTarget, cx: f32, cy: f32, is_dark: 
                 }
             }
         }
-    }
-}
-
-pub fn render_layered_window<F>(
-    hwnd: HWND,
-    width_dip: f32,
-    height_dip: f32,
-    d2d: &ID2D1Factory,
-    dwrite: &IDWriteFactory,
-    draw_fn: F,
-) where
-    F: FnOnce(&ID2D1RenderTarget, &IDWriteFactory, f32, f32),
-{
-    let scale = dpi_scale(hwnd);
-    let px_w = (width_dip * scale).round() as i32;
-    let px_h = (height_dip * scale).round() as i32;
-    if px_w <= 0 || px_h <= 0 {
-        return;
-    }
-
-    unsafe {
-        let screen_dc = GetDC(HWND::default());
-        let mem_dc = CreateCompatibleDC(screen_dc);
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: px_w,
-                biHeight: -px_h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let Ok(dib) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(HWND::default(), screen_dc);
-            return;
-        };
-        let old_obj = SelectObject(mem_dc, dib);
-
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0 * scale,
-            dpiY: 96.0 * scale,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-        };
-
-        if let Ok(dc_target) = d2d.CreateDCRenderTarget(&props) {
-            let bind_rect = RECT {
-                left: 0,
-                top: 0,
-                right: px_w,
-                bottom: px_h,
-            };
-            if dc_target.BindDC(mem_dc, &bind_rect).is_ok() {
-                let rt: ID2D1RenderTarget = dc_target.cast().unwrap();
-                rt.BeginDraw();
-                rt.Clear(Some(&COL_CLEAR));
-                draw_fn(&rt, dwrite, width_dip, height_dip);
-                let _ = rt.EndDraw(None, None);
-            }
-        }
-
-        let size = SIZE { cx: px_w, cy: px_h };
-        let pt_src = POINT { x: 0, y: 0 };
-        let blend = BLENDFUNCTION {
-            BlendOp: AC_SRC_OVER as u8,
-            BlendFlags: 0,
-            SourceConstantAlpha: 255,
-            AlphaFormat: AC_SRC_ALPHA as u8,
-        };
-
-        let _ = UpdateLayeredWindow(
-            hwnd,
-            screen_dc,
-            None,
-            Some(&size),
-            mem_dc,
-            Some(&pt_src),
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-
-        SelectObject(mem_dc, old_obj);
-        let _ = DeleteObject(dib);
-        let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(HWND::default(), screen_dc);
     }
 }

@@ -1,23 +1,26 @@
 use crate::icons::{
-    load_png_bitmap, SETTINGS_ICON_LOCATION, SETTINGS_ICON_REFRESH, SETTINGS_ICON_STARTUP,
-    SETTINGS_ICON_TEMP,
+    create_wic_factory, load_png_bitmap, SETTINGS_ICON_LOCATION, SETTINGS_ICON_REFRESH,
+    SETTINGS_ICON_STARTUP, SETTINGS_ICON_TEMP,
 };
 use crate::models::AppSettings;
 use crate::ui::{
-    cursor_pos, draw_text, draw_theme_badge_icon, monitor_work_area, render_layered_window,
-    DipRect, ThemePalette, WM_MOUSELEAVE,
+    cursor_pos, draw_text, draw_text_ellipsis, draw_theme_badge_icon, monitor_work_area, DipRect,
+    LayeredSurface, ThemePalette, WM_MOUSELEAVE,
 };
+use std::sync::Once;
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Factory, ID2D1RenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_ELLIPSE,
+    ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_ELLIPSE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
     DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_FAR, DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
+use windows::Win32::Graphics::Imaging::IWICImagingFactory;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
@@ -40,6 +43,8 @@ pub const WM_SETTINGS_REFRESH_WEATHER: u32 = WM_APP + 23;
 pub const WM_SETTINGS_CLOSED: u32 = WM_APP + 24;
 pub const WM_SETTINGS_TOGGLE_THEME: u32 = WM_APP + 25;
 
+static REGISTER_SETTINGS_CLASS: Once = Once::new();
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HitZone {
     Close,
@@ -54,6 +59,10 @@ struct SettingsState {
     owner: HWND,
     d2d: ID2D1Factory,
     dwrite: IDWriteFactory,
+    // Keep icon bitmaps before surface so ID2D1Bitmaps drop before ID2D1DCRenderTarget.
+    icon_bitmaps: [Option<ID2D1Bitmap>; 4],
+    wic: Option<IWICImagingFactory>,
+    surface: Option<LayeredSurface>,
     city: String,
     is_imperial: bool,
     is_dark_mode: bool,
@@ -101,15 +110,17 @@ pub fn show_settings_window(
     unsafe {
         let hinst = GetModuleHandleW(None).ok()?;
         let class_name = w!("Clim8SettingsCardClass");
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(settings_wnd_proc),
-            hInstance: hinst.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
+        REGISTER_SETTINGS_CLASS.call_once(|| {
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(settings_wnd_proc),
+                hInstance: hinst.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+        });
 
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -131,6 +142,9 @@ pub fn show_settings_window(
             owner,
             d2d,
             dwrite,
+            icon_bitmaps: [None, None, None, None],
+            wic: create_wic_factory(),
+            surface: None,
             city: settings.city.clone(),
             is_imperial: settings.is_imperial,
             is_dark_mode: settings.is_dark_mode,
@@ -205,202 +219,229 @@ fn draw_toggle(rt: &ID2D1RenderTarget, pal: &ThemePalette, r: DipRect, checked: 
 
 fn paint_settings(hwnd: HWND) {
     unsafe {
-        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SettingsState;
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SettingsState;
         if ptr.is_null() {
             return;
         }
-        let st = &*ptr;
+        let st = &mut *ptr;
+
+        let needs_surface = match st.surface.as_ref() {
+            Some(s) => !s.matches_size(hwnd, SETTINGS_W_DIP, SETTINGS_H_DIP),
+            None => true,
+        };
+        if needs_surface {
+            st.icon_bitmaps = [None, None, None, None];
+            st.surface = LayeredSurface::create(hwnd, SETTINGS_W_DIP, SETTINGS_H_DIP, &st.d2d);
+        }
+        let Some(ref surface) = st.surface else {
+            return;
+        };
+
         let pal = ThemePalette::for_mode(st.is_dark_mode);
+        let dwrite = &st.dwrite;
+        let wic = st.wic.as_ref();
+        let icon_bitmaps = &mut st.icon_bitmaps;
+        let city = &st.city;
+        let is_imperial = st.is_imperial;
+        let is_dark_mode = st.is_dark_mode;
+        let start_with_windows = st.start_with_windows;
+        let hovered = st.hovered;
+        let pressed = st.pressed;
+        let w = SETTINGS_W_DIP;
+        let h = SETTINGS_H_DIP;
 
-        render_layered_window(
-            hwnd,
-            SETTINGS_W_DIP,
-            SETTINGS_H_DIP,
-            &st.d2d,
-            &st.dwrite,
-            |rt: &ID2D1RenderTarget, dwrite: &IDWriteFactory, w: f32, h: f32| {
-                let outer = DipRect::new(0.5, 0.5, w - 1.0, h - 1.0).to_rounded(24.0);
-                if let Ok(bg) = rt.CreateSolidColorBrush(&pal.outer_bg, None) {
-                    rt.FillRoundedRectangle(&outer, &bg);
+        let ok = surface.render(hwnd, |rt: &ID2D1RenderTarget| {
+            let outer = DipRect::new(0.5, 0.5, w - 1.0, h - 1.0).to_rounded(24.0);
+            if let Ok(bg) = rt.CreateSolidColorBrush(&pal.outer_bg, None) {
+                rt.FillRoundedRectangle(&outer, &bg);
+            }
+            if let Ok(border) = rt.CreateSolidColorBrush(&pal.outer_border, None) {
+                rt.DrawRoundedRectangle(&outer, &border, 1.0, None);
+            }
+
+            // Header
+            draw_text(
+                rt,
+                dwrite,
+                "Settings",
+                DipRect::new(16.0, 12.0, 180.0, 30.0),
+                16.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                pal.primary_text,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+
+            // Close button
+            let cr = close_rect();
+            if pressed == Some(HitZone::Close) {
+                if let Ok(b) = rt.CreateSolidColorBrush(&pal.press_bg, None) {
+                    rt.FillRoundedRectangle(&cr.to_rounded(9.0), &b);
                 }
-                if let Ok(border) = rt.CreateSolidColorBrush(&pal.outer_border, None) {
-                    rt.DrawRoundedRectangle(&outer, &border, 1.0, None);
+            } else if hovered == Some(HitZone::Close) {
+                if let Ok(b) = rt.CreateSolidColorBrush(&pal.hover_bg, None) {
+                    rt.FillRoundedRectangle(&cr.to_rounded(9.0), &b);
+                }
+            }
+            draw_text(
+                rt,
+                dwrite,
+                "×",
+                cr,
+                19.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                pal.secondary_text,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            );
+
+            let rows: [(HitZone, Option<(usize, &[u8])>, &str); 5] = [
+                (HitZone::Location, Some((0, SETTINGS_ICON_LOCATION)), "Location"),
+                (
+                    HitZone::Units,
+                    Some((1, SETTINGS_ICON_TEMP)),
+                    "Temperature units",
+                ),
+                (HitZone::Theme, None, "Dark mode"),
+                (
+                    HitZone::Startup,
+                    Some((2, SETTINGS_ICON_STARTUP)),
+                    "Start with Windows",
+                ),
+                (
+                    HitZone::Refresh,
+                    Some((3, SETTINGS_ICON_REFRESH)),
+                    "Refresh weather",
+                ),
+            ];
+
+            for (i, (zone, icon_spec, label)) in rows.iter().enumerate() {
+                let r = row_rect(i);
+                let bg = if pressed == Some(*zone) {
+                    Some(pal.press_bg)
+                } else if hovered == Some(*zone) {
+                    Some(pal.hover_bg)
+                } else {
+                    None
+                };
+                if let Some(col) = bg {
+                    if let Ok(b) = rt.CreateSolidColorBrush(&col, None) {
+                        rt.FillRoundedRectangle(&r.to_rounded(12.0), &b);
+                    }
                 }
 
-                // Header
+                // Icon badge
+                let badge = DipRect::new(r.x + 7.0, r.y + 8.0, 26.0, 26.0);
+                if let Ok(b) = rt.CreateSolidColorBrush(&pal.icon_badge, None) {
+                    rt.FillRoundedRectangle(&badge.to_rounded(8.0), &b);
+                }
+                if let Some((slot, bytes)) = icon_spec {
+                    if icon_bitmaps[*slot].is_none() {
+                        if let Some(factory) = wic {
+                            icon_bitmaps[*slot] = load_png_bitmap(factory, rt, bytes);
+                        }
+                    }
+                    if let Some(ref bmp) = icon_bitmaps[*slot] {
+                        let dst =
+                            DipRect::new(badge.x + 4.0, badge.y + 4.0, 18.0, 18.0).to_d2d();
+                        rt.DrawBitmap(
+                            bmp,
+                            Some(&dst),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                } else {
+                    draw_theme_badge_icon(rt, badge.x + 13.0, badge.y + 13.0, is_dark_mode);
+                }
+
+                // Row label
                 draw_text(
                     rt,
                     dwrite,
-                    "Settings",
-                    DipRect::new(16.0, 12.0, 180.0, 30.0),
-                    16.0,
-                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    label,
+                    DipRect::new(r.x + 42.0, r.y, 150.0, r.h),
+                    13.0,
+                    DWRITE_FONT_WEIGHT_NORMAL,
                     pal.primary_text,
                     DWRITE_TEXT_ALIGNMENT_LEADING,
                     DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 );
 
-                // Close button
-                let cr = close_rect();
-                if st.pressed == Some(HitZone::Close) {
-                    if let Ok(b) = rt.CreateSolidColorBrush(&pal.press_bg, None) {
-                        rt.FillRoundedRectangle(&cr.to_rounded(9.0), &b);
+                // Right-side control
+                match zone {
+                    HitZone::Location => {
+                        draw_text_ellipsis(
+                            rt,
+                            dwrite,
+                            city,
+                            DipRect::new(r.x + 166.0, r.y, r.w - 174.0, r.h),
+                            12.0,
+                            DWRITE_FONT_WEIGHT_NORMAL,
+                            pal.secondary_text,
+                            DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        );
                     }
-                } else if st.hovered == Some(HitZone::Close) {
-                    if let Ok(b) = rt.CreateSolidColorBrush(&pal.hover_bg, None) {
-                        rt.FillRoundedRectangle(&cr.to_rounded(9.0), &b);
+                    HitZone::Units => {
+                        draw_text(
+                            rt,
+                            dwrite,
+                            if is_imperial { "°F" } else { "°C" },
+                            DipRect::new(r.x + 210.0, r.y, r.w - 218.0, r.h),
+                            12.0,
+                            DWRITE_FONT_WEIGHT_NORMAL,
+                            pal.secondary_text,
+                            DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        );
                     }
+                    HitZone::Theme => {
+                        draw_toggle(rt, &pal, r, is_dark_mode);
+                    }
+                    HitZone::Startup => {
+                        draw_toggle(rt, &pal, r, start_with_windows);
+                    }
+                    HitZone::Refresh => {
+                        draw_text(
+                            rt,
+                            dwrite,
+                            "›",
+                            DipRect::new(r.x + r.w - 24.0, r.y - 1.0, 16.0, r.h),
+                            19.0,
+                            DWRITE_FONT_WEIGHT_NORMAL,
+                            pal.secondary_text,
+                            DWRITE_TEXT_ALIGNMENT_TRAILING,
+                            DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                        );
+                    }
+                    HitZone::Close => {}
                 }
-                draw_text(
-                    rt,
-                    dwrite,
-                    "×",
-                    cr,
-                    19.0,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    pal.secondary_text,
-                    DWRITE_TEXT_ALIGNMENT_CENTER,
-                    DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                );
+            }
 
-                let rows: [(HitZone, Option<&[u8]>, &str); 5] = [
-                    (HitZone::Location, Some(SETTINGS_ICON_LOCATION), "Location"),
-                    (
-                        HitZone::Units,
-                        Some(SETTINGS_ICON_TEMP),
-                        "Temperature units",
-                    ),
-                    (HitZone::Theme, None, "Dark mode"),
-                    (
-                        HitZone::Startup,
-                        Some(SETTINGS_ICON_STARTUP),
-                        "Start with Windows",
-                    ),
-                    (
-                        HitZone::Refresh,
-                        Some(SETTINGS_ICON_REFRESH),
-                        "Refresh weather",
-                    ),
-                ];
+            // Footer
+            draw_text(
+                rt,
+                dwrite,
+                if is_dark_mode {
+                    "Google Weather · Dark theme"
+                } else {
+                    "Google Weather · Light theme"
+                },
+                DipRect::new(19.0, h - 28.0, w - 38.0, 16.0),
+                10.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                pal.secondary_text,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_FAR,
+            );
+        });
 
-                for (i, (zone, icon_bytes, label)) in rows.iter().enumerate() {
-                    let r = row_rect(i);
-                    let bg = if st.pressed == Some(*zone) {
-                        Some(pal.press_bg)
-                    } else if st.hovered == Some(*zone) {
-                        Some(pal.hover_bg)
-                    } else {
-                        None
-                    };
-                    if let Some(col) = bg {
-                        if let Ok(b) = rt.CreateSolidColorBrush(&col, None) {
-                            rt.FillRoundedRectangle(&r.to_rounded(12.0), &b);
-                        }
-                    }
-
-                    // Icon badge
-                    let badge = DipRect::new(r.x + 7.0, r.y + 8.0, 26.0, 26.0);
-                    if let Ok(b) = rt.CreateSolidColorBrush(&pal.icon_badge, None) {
-                        rt.FillRoundedRectangle(&badge.to_rounded(8.0), &b);
-                    }
-                    if let Some(bytes) = icon_bytes {
-                        if let Some(bmp) = load_png_bitmap(rt, bytes) {
-                            let dst =
-                                DipRect::new(badge.x + 4.0, badge.y + 4.0, 18.0, 18.0).to_d2d();
-                            rt.DrawBitmap(
-                                &bmp,
-                                Some(&dst),
-                                1.0,
-                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                                None,
-                            );
-                        }
-                    } else {
-                        draw_theme_badge_icon(rt, badge.x + 13.0, badge.y + 13.0, st.is_dark_mode);
-                    }
-
-                    // Row label
-                    draw_text(
-                        rt,
-                        dwrite,
-                        label,
-                        DipRect::new(r.x + 42.0, r.y, 150.0, r.h),
-                        13.0,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        pal.primary_text,
-                        DWRITE_TEXT_ALIGNMENT_LEADING,
-                        DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                    );
-
-                    // Right-side control
-                    match zone {
-                        HitZone::Location => {
-                            draw_text(
-                                rt,
-                                dwrite,
-                                &st.city,
-                                DipRect::new(r.x + 166.0, r.y, r.w - 174.0, r.h),
-                                12.0,
-                                DWRITE_FONT_WEIGHT_NORMAL,
-                                pal.secondary_text,
-                                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                            );
-                        }
-                        HitZone::Units => {
-                            draw_text(
-                                rt,
-                                dwrite,
-                                if st.is_imperial { "°F" } else { "°C" },
-                                DipRect::new(r.x + 210.0, r.y, r.w - 218.0, r.h),
-                                12.0,
-                                DWRITE_FONT_WEIGHT_NORMAL,
-                                pal.secondary_text,
-                                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                            );
-                        }
-                        HitZone::Theme => {
-                            draw_toggle(rt, &pal, r, st.is_dark_mode);
-                        }
-                        HitZone::Startup => {
-                            draw_toggle(rt, &pal, r, st.start_with_windows);
-                        }
-                        HitZone::Refresh => {
-                            draw_text(
-                                rt,
-                                dwrite,
-                                "›",
-                                DipRect::new(r.x + r.w - 24.0, r.y - 1.0, 16.0, r.h),
-                                19.0,
-                                DWRITE_FONT_WEIGHT_NORMAL,
-                                pal.secondary_text,
-                                DWRITE_TEXT_ALIGNMENT_TRAILING,
-                                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-                            );
-                        }
-                        HitZone::Close => {}
-                    }
-                }
-
-                // Footer
-                draw_text(
-                    rt,
-                    dwrite,
-                    if st.is_dark_mode {
-                        "Google Weather · Dark theme"
-                    } else {
-                        "Google Weather · Light theme"
-                    },
-                    DipRect::new(19.0, h - 28.0, w - 38.0, 16.0),
-                    10.5,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    pal.secondary_text,
-                    DWRITE_TEXT_ALIGNMENT_LEADING,
-                    DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-                );
-            },
-        );
+        if !ok {
+            st.icon_bitmaps = [None, None, None, None];
+            st.surface = None;
+        }
     }
 }
 
@@ -503,7 +544,9 @@ unsafe extern "system" fn settings_wnd_proc(
             if !ptr.is_null() {
                 let st = Box::from_raw(ptr);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                let _ = PostMessageW(st.owner, WM_SETTINGS_CLOSED, WPARAM(0), LPARAM(0));
+                let owner = st.owner;
+                drop(st);
+                let _ = PostMessageW(owner, WM_SETTINGS_CLOSED, WPARAM(0), LPARAM(0));
             }
             LRESULT(0)
         }

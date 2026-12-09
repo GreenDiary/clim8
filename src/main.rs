@@ -36,7 +36,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Direct2D::ID2D1Factory;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoFreeUnusedLibraries, CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
@@ -54,8 +56,8 @@ const SINGLE_CLICK_TIMER_ID: usize = 1;
 
 struct AppController {
     host_hwnd: HWND,
-    d2d: ID2D1Factory,
-    dwrite: IDWriteFactory,
+    d2d: Option<ID2D1Factory>,
+    dwrite: Option<IDWriteFactory>,
     settings: AppSettings,
     weather_hwnd: Option<HWND>,
     settings_hwnd: Option<HWND>,
@@ -69,6 +71,16 @@ struct AppController {
 }
 
 impl AppController {
+    fn ensure_graphics(&mut self) -> Option<(ID2D1Factory, IDWriteFactory)> {
+        if self.d2d.is_none() {
+            self.d2d = ui::create_d2d_factory();
+        }
+        if self.dwrite.is_none() {
+            self.dwrite = ui::create_dwrite_factory();
+        }
+        Some((self.d2d.clone()?, self.dwrite.clone()?))
+    }
+
     fn close_menu(&mut self) {
         if let Some(h) = self.menu_hwnd.take() {
             unsafe {
@@ -94,24 +106,32 @@ impl AppController {
         }
     }
 
-    fn trim_if_idle(&self) {
+    fn trim_if_idle(&mut self) {
         if self.weather_hwnd.is_none()
             && self.settings_hwnd.is_none()
             && self.menu_hwnd.is_none()
         {
+            self.d2d = None;
+            self.dwrite = None;
+            unsafe {
+                CoFreeUnusedLibraries();
+            }
             ui::trim_working_set();
         }
     }
 
     fn show_tray_menu(&mut self) {
         self.close_menu();
+        let Some((d2d, dwrite)) = self.ensure_graphics() else {
+            return;
+        };
         let pt = ui::cursor_pos();
         self.menu_hwnd = show_tray_menu(
             self.host_hwnd,
             pt,
             self.settings.is_dark_mode,
-            self.d2d.clone(),
-            self.dwrite.clone(),
+            d2d,
+            dwrite,
         );
     }
 
@@ -124,12 +144,15 @@ impl AppController {
                 let _ = SetForegroundWindow(hwnd);
             }
         } else {
+            let Some((d2d, dwrite)) = self.ensure_graphics() else {
+                return;
+            };
             self.weather_hwnd = show_weather_window(
                 self.host_hwnd,
                 &self.settings,
                 self.saved_card_pos,
-                self.d2d.clone(),
-                self.dwrite.clone(),
+                d2d,
+                dwrite,
             );
         }
 
@@ -149,11 +172,14 @@ impl AppController {
                 let _ = SetForegroundWindow(hwnd);
             }
         } else {
+            let Some((d2d, dwrite)) = self.ensure_graphics() else {
+                return;
+            };
             self.settings_hwnd = show_settings_window(
                 self.host_hwnd,
                 &self.settings,
-                self.d2d.clone(),
-                self.dwrite.clone(),
+                d2d,
+                dwrite,
             );
         }
     }
@@ -170,7 +196,7 @@ impl AppController {
             return;
         }
 
-        // Also refresh if cached snapshot is missing the new 7-day / sunrise fields
+        // Also refresh if cached snapshot is missing the 7-day / sunrise fields
         let has_full_v2_data = self
             .settings
             .cached_weather
@@ -275,6 +301,11 @@ impl AppController {
                 }
             }
         }
+
+        unsafe {
+            CoFreeUnusedLibraries();
+        }
+        ui::trim_working_set();
     }
 
     fn start_weather_refresh(&mut self) {
@@ -340,6 +371,11 @@ impl AppController {
                 }
             }
         }
+
+        unsafe {
+            CoFreeUnusedLibraries();
+        }
+        ui::trim_working_set();
     }
 
     fn toggle_units(&mut self) {
@@ -515,15 +551,6 @@ fn main() {
             settings::save(&cfg);
         }
 
-        let Some(d2d) = ui::create_d2d_factory() else {
-            CoUninitialize();
-            return;
-        };
-        let Some(dwrite) = ui::create_dwrite_factory() else {
-            CoUninitialize();
-            return;
-        };
-
         let Ok(hinst) = GetModuleHandleW(None) else {
             CoUninitialize();
             return;
@@ -557,8 +584,8 @@ fn main() {
 
         let controller = Box::new(AppController {
             host_hwnd,
-            d2d,
-            dwrite,
+            d2d: None,
+            dwrite: None,
             settings: cfg,
             weather_hwnd: None,
             settings_hwnd: None,
