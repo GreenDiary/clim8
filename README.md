@@ -1,4 +1,4 @@
-# clim8 for Windows (`v2.1.3`)
+# clim8 for Windows (`v2.1.4`)
 
 An ultra-lightweight native Windows system-tray weather card written in **Rust** (`Win32` + `Direct2D` + `DirectWrite` + `WIC` + `WinHTTP` + `WinRT Geolocation`), powered by the [Google Weather API](https://developers.google.com/maps/documentation/weather).
 
@@ -21,15 +21,15 @@ Zero external runtimes, zero WebView/Chromium overhead, and a self-contained foo
 | **Active RAM** | 50–60 MB | **~5.3 MB** |
 | **Idle CPU** | 0% | **0%** |
 | **Packaged Size** | ~200 MB installed (55 MB installer) | **~290 KB** |
-| **API Calls / Refresh** | 3 calls | **2 calls** (33% fewer) |
+| **API Calls / Refresh** | 3 calls | **1 call** normal (2 calls once / 12h) |
 
 ## Quick Install (Windows x64)
 
-Download **`Clim8-Setup-v2.1.3.exe`** (or the standalone portable **`Clim8.exe`**) from the [Releases](https://github.com/GreenDiary/clim8/releases) page. No runtime needs to be installed and no administrator privileges are required.
+Download **`Clim8-Setup-v2.1.4.exe`** (or the standalone portable **`Clim8.exe`**) from the [Releases](https://github.com/GreenDiary/clim8/releases) page. No runtime needs to be installed and no administrator privileges are required.
 
 - **Install location**: `%LOCALAPPDATA%\Programs\Clim8` with a Start Menu shortcut and optional Desktop shortcut.
 - **API key page**: Paste your Google Weather API key during setup to save it to your Windows account as `CLIM8_GOOGLE_WEATHER_API_KEY`.
-- **Silent install**: Run `Clim8-Setup-v2.1.3.exe /S`.
+- **Silent install**: Run `Clim8-Setup-v2.1.4.exe /S`.
 - **Clean upgrades & uninstall**: Automatically stops any running tray instance before upgrading or uninstalling, removes the Windows startup entry on uninstall, and asks before deleting `%LOCALAPPDATA%\Clim8`.
 
 ## API Key Setup
@@ -56,7 +56,7 @@ Restrict your key to the **Weather API** in Google Cloud Console.
 - **Smart caching & zero idle polling**:
   - **Tray idle (card closed)**: Releases Direct2D/DirectWrite factories, calls `CoFreeUnusedLibraries`, and trims the working set—zero background API polling.
   - **On open**: Uses cached weather from `%LOCALAPPDATA%\Clim8\settings.json` with **0 API calls** if under **10 minutes** old; refreshes automatically if stale.
-  - **While open**: Refreshes automatically every **15 minutes** (2 API calls per refresh: `currentConditions:lookup` + `forecast/days:lookup?days=7&pageSize=7`).
+  - **While open**: Refreshes `currentConditions:lookup` every **15 minutes** (**1 API call**), and reuses `forecast/days:lookup` (7-day forecast + sunrise/sunset) for **12 hours** (or until the local calendar date or location changes).
   - **Google Weather icons**: Downloads official dark/light PNG icons once into `%LOCALAPPDATA%\Clim8\icon-cache\` and caches decoded Direct2D bitmaps per open window with Google/Pixel Weather's blue-purple crescent moon tint for nighttime skies.
 
 ## Building from Source
@@ -70,6 +70,9 @@ cargo build --release --target x86_64-pc-windows-msvc
 The stripped, LTO-optimized executable is built at `target\x86_64-pc-windows-msvc\release\Clim8.exe`. Pushing a `v*` tag triggers `.github/workflows/release.yml` to compile `Clim8.exe`, build the NSIS installer, and publish a GitHub Release automatically.
 
 ## Changelog
+
+### `v2.1.4`
+- **Split API caching (~1 API call per refresh)**: Normal refreshes (10-minute cache on open, 15-minute timer while open) now call only `currentConditions:lookup` (1 API call), while `forecast/days:lookup` (7-day forecast + sunrise/sunset) is cached for **12 hours** and automatically refreshed whenever 12 hours pass, the local date rolls over past midnight, or your location changes.
 
 ### `v2.1.3`
 - **Fixed close-and-reopen RAM jump (24 MB → ~5–6 MB)**:

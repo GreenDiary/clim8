@@ -9,7 +9,7 @@ fn main() {
         res.set_manifest(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="2.1.3.0" processorArchitecture="*" name="GreenDiary.Clim8" type="win32"/>
+  <assemblyIdentity version="2.1.4.0" processorArchitecture="*" name="GreenDiary.Clim8" type="win32"/>
   <description>Clim8 Weather Card for Windows</description>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>

@@ -25,11 +25,11 @@ use crate::ui::weather_card::{
     show_weather_window, update_weather_window, window_position, WM_CARD_CLOSED, WM_CARD_REFRESH,
     WM_CARD_TOGGLE_UNITS,
 };
-use crate::weather::WeatherError;
+use crate::weather::{CachedDaily, WeatherError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use time::format_description::well_known::Rfc3339;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 use windows::core::w;
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM,
@@ -67,7 +67,7 @@ struct AppController {
     location_in_progress: bool,
     weather_in_progress: bool,
     location_result: Arc<Mutex<Option<(Result<DeviceLocation, LocationError>, bool)>>>,
-    weather_result: Arc<Mutex<Option<Result<WeatherSnapshot, WeatherError>>>>,
+    weather_result: Arc<Mutex<Option<Result<(WeatherSnapshot, bool), WeatherError>>>>,
 }
 
 impl AppController {
@@ -182,6 +182,38 @@ impl AppController {
         }
     }
 
+    fn today_local_ymd() -> String {
+        let now = UtcOffset::current_local_offset()
+            .map(|off| OffsetDateTime::now_utc().to_offset(off))
+            .unwrap_or_else(|_| OffsetDateTime::now_utc());
+        format!("{:04}-{:02}-{:02}", now.year(), now.month() as u8, now.day())
+    }
+
+    fn reusable_daily_cache(&self) -> Option<CachedDaily> {
+        let wx = self.settings.cached_weather.as_ref()?;
+        if wx.days.len() < 7 || wx.sunrise_time.is_empty() || wx.sunset_time.is_empty() {
+            return None;
+        }
+        let daily_date = self.settings.cached_daily_date.as_deref()?;
+        if daily_date != Self::today_local_ymd() {
+            return None;
+        }
+        let daily_at = self
+            .settings
+            .cached_daily_at
+            .as_deref()
+            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())?;
+        if (OffsetDateTime::now_utc() - daily_at).whole_hours() >= 12 {
+            return None;
+        }
+        Some(CachedDaily {
+            is_imperial: wx.is_imperial,
+            sunrise_time: wx.sunrise_time.clone(),
+            sunset_time: wx.sunset_time.clone(),
+            days: wx.days.clone(),
+        })
+    }
+
     fn refresh_weather_if_stale(&mut self) {
         if !self.settings.has_device_location {
             if let Some(h) = self.weather_hwnd {
@@ -194,24 +226,16 @@ impl AppController {
             return;
         }
 
-        // Also refresh if cached snapshot is missing the 7-day / sunrise fields
-        let has_full_v2_data = self
+        let daily_valid = self.reusable_daily_cache().is_some();
+        let current_fresh = self
             .settings
-            .cached_weather
-            .as_ref()
-            .map(|wx| wx.days.len() >= 7 && !wx.sunrise_time.is_empty())
+            .cached_weather_at
+            .as_deref()
+            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+            .map(|ts| (OffsetDateTime::now_utc() - ts).whole_minutes() < 10)
             .unwrap_or(false);
 
-        let is_fresh = has_full_v2_data
-            && self
-                .settings
-                .cached_weather_at
-                .as_deref()
-                .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
-                .map(|ts| (OffsetDateTime::now_utc() - ts).whole_minutes() < 10)
-                .unwrap_or(false);
-
-        if !is_fresh {
+        if !(daily_valid && current_fresh) {
             self.start_weather_refresh();
         }
     }
@@ -262,6 +286,8 @@ impl AppController {
                 if moved {
                     self.settings.cached_weather = None;
                     self.settings.cached_weather_at = None;
+                    self.settings.cached_daily_at = None;
+                    self.settings.cached_daily_date = None;
                 }
                 settings::save(&self.settings);
 
@@ -318,12 +344,13 @@ impl AppController {
         let lat = self.settings.latitude;
         let lon = self.settings.longitude;
         let imperial = self.settings.is_imperial;
+        let cached_daily = self.reusable_daily_cache();
         let host_raw = self.host_hwnd.0 as usize;
         let slot = Arc::clone(&self.weather_result);
 
         thread::spawn(move || {
-            let res = weather::fetch_weather(lat, lon, imperial);
-            if let Ok(ref snapshot) = res {
+            let res = weather::fetch_weather(lat, lon, imperial, cached_daily);
+            if let Ok((ref snapshot, _)) = res {
                 icons::prefetch_snapshot_icons(snapshot);
             }
             if let Ok(mut guard) = slot.lock() {
@@ -344,10 +371,14 @@ impl AppController {
         };
 
         match res {
-            Ok(snapshot) => {
+            Ok((snapshot, daily_fetched)) => {
+                let now_iso = OffsetDateTime::now_utc().format(&Rfc3339).ok();
                 self.settings.cached_weather = Some(snapshot);
-                self.settings.cached_weather_at =
-                    OffsetDateTime::now_utc().format(&Rfc3339).ok();
+                self.settings.cached_weather_at = now_iso.clone();
+                if daily_fetched {
+                    self.settings.cached_daily_at = now_iso;
+                    self.settings.cached_daily_date = Some(Self::today_local_ymd());
+                }
                 settings::save(&self.settings);
                 if let Some(wh) = self.weather_hwnd {
                     update_weather_window(wh, &self.settings, None);
