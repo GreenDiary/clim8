@@ -33,26 +33,37 @@ impl TrayIcon {
             .map(|h| HICON(h.0))
             .unwrap_or_default();
 
-            let mut nid = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: TRAY_ICON_ID,
-                uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-                uCallbackMessage: WM_TRAY_ICON,
-                hIcon: hicon,
-                ..Default::default()
-            };
-
-            let tip = "Clim8";
-            for (i, ch) in tip.encode_utf16().enumerate() {
-                if i + 1 < nid.szTip.len() {
-                    nid.szTip[i] = ch;
-                }
-            }
-
+            let nid = Self::build_nid(hwnd, hicon);
             let added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
             Self { hwnd, hicon, added }
         }
+    }
+
+    pub fn readd(&mut self) {
+        unsafe {
+            let nid = Self::build_nid(self.hwnd, self.hicon);
+            self.added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+        }
+    }
+
+    fn build_nid(hwnd: HWND, hicon: HICON) -> NOTIFYICONDATAW {
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: WM_TRAY_ICON,
+            hIcon: hicon,
+            ..Default::default()
+        };
+
+        let tip = "Clim8";
+        for (i, ch) in tip.encode_utf16().enumerate() {
+            if i + 1 < nid.szTip.len() {
+                nid.szTip[i] = ch;
+            }
+        }
+        nid
     }
 }
 

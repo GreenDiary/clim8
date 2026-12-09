@@ -45,9 +45,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA,
-    HWND_MESSAGE, MSG, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, TranslateMessage,
+    GWLP_USERDATA, MSG, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_LOCATION_DONE: u32 = WM_APP + 40;
@@ -56,6 +56,8 @@ const SINGLE_CLICK_TIMER_ID: usize = 1;
 
 struct AppController {
     host_hwnd: HWND,
+    tray: Option<TrayIcon>,
+    taskbar_created_msg: u32,
     d2d: Option<ID2D1Factory>,
     dwrite: Option<IDWriteFactory>,
     settings: AppSettings,
@@ -443,7 +445,6 @@ impl AppController {
         }
         if let Some(wh) = self.weather_hwnd {
             update_weather_window(wh, &self.settings, None);
-            self.start_weather_refresh();
         }
     }
 
@@ -586,7 +587,15 @@ unsafe extern "system" fn host_wnd_proc(
             app.on_weather_done();
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            if app.taskbar_created_msg != 0 && msg == app.taskbar_created_msg {
+                if let Some(ref mut tray) = app.tray {
+                    tray.readd();
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 
@@ -625,16 +634,19 @@ fn main() {
         };
         let _ = RegisterClassW(&wc);
 
+        let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+
+        // Hidden top-level tool window (never shown) so Explorer's TaskbarCreated broadcast reaches us.
         let Ok(host_hwnd) = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WS_EX_TOOLWINDOW,
             host_class,
             w!("Clim8Host"),
-            WINDOW_STYLE(0),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            HWND_MESSAGE,
+            None,
             None,
             hinst,
             None,
@@ -645,6 +657,8 @@ fn main() {
 
         let controller = Box::new(AppController {
             host_hwnd,
+            tray: None,
+            taskbar_created_msg,
             d2d: None,
             dwrite: None,
             settings: cfg,
@@ -662,7 +676,7 @@ fn main() {
         let controller_ptr = Box::into_raw(controller);
         SetWindowLongPtrW(host_hwnd, GWLP_USERDATA, controller_ptr as isize);
 
-        let _tray = TrayIcon::create(host_hwnd);
+        (*controller_ptr).tray = Some(TrayIcon::create(host_hwnd));
 
         let is_background = std::env::args().any(|a| a.eq_ignore_ascii_case("--background"));
         if !is_background {
@@ -677,7 +691,7 @@ fn main() {
             DispatchMessageW(&msg);
         }
 
-        drop(_tray);
+        (*controller_ptr).tray = None;
         SetWindowLongPtrW(host_hwnd, GWLP_USERDATA, 0);
         let _ = Box::from_raw(controller_ptr);
         let _ = DestroyWindow(host_hwnd);

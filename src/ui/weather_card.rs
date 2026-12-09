@@ -12,7 +12,7 @@ use std::sync::Once;
 use time::format_description::well_known::Rfc3339;
 use time::{Date, OffsetDateTime, UtcOffset};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1Factory, ID2D1RenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
@@ -246,11 +246,20 @@ pub fn show_weather_window(
         let px_w = (CARD_W_DIP * scale).round() as i32;
         let px_h = (CARD_H_DIP * scale).round() as i32;
 
+        let pad = (8.0 * scale).round() as i32;
         let (x, y) = if let Some((sx, sy)) = saved_pos {
-            (sx, sy)
+            let work = monitor_work_area(POINT {
+                x: sx + px_w / 2,
+                y: sy + px_h / 2,
+            });
+            let max_x = (work.right - px_w - pad).max(work.left + pad);
+            let max_y = (work.bottom - px_h - pad).max(work.top + pad);
+            (
+                sx.clamp(work.left + pad, max_x),
+                sy.clamp(work.top + pad, max_y),
+            )
         } else {
             let work = monitor_work_area(cursor_pos());
-            let pad = (8.0 * scale).round() as i32;
             (
                 (work.right - px_w - pad).max(work.left + pad),
                 (work.bottom - px_h - pad).max(work.top + pad),

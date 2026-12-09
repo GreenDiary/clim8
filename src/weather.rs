@@ -17,6 +17,60 @@ pub struct CachedDaily {
     pub days: Vec<DailyForecast>,
 }
 
+fn read_user_env_registry(name: windows::core::PCWSTR) -> Option<String> {
+    use std::ffi::c_void;
+    use windows::core::w;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+
+    unsafe {
+        let mut cb: u32 = 0;
+        let st = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Environment"),
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut cb),
+        );
+        if st != ERROR_SUCCESS || cb < 2 {
+            return None;
+        }
+        let mut buf = vec![0u16; (cb as usize + 1) / 2];
+        let mut cb_out = (buf.len() * 2) as u32;
+        let st = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Environment"),
+            name,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            Some(&mut cb_out),
+        );
+        if st != ERROR_SUCCESS {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let val = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+        if val.is_empty() {
+            None
+        } else {
+            Some(val)
+        }
+    }
+}
+
+fn resolve_api_key() -> String {
+    if let Ok(val) = std::env::var("CLIM8_GOOGLE_WEATHER_API_KEY") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    read_user_env_registry(windows::core::w!("CLIM8_GOOGLE_WEATHER_API_KEY")).unwrap_or_default()
+}
+
 /// Fetches live current conditions, and only calls `forecast/days:lookup` when
 /// `cached_daily` is `None` (expired after 12h, date changed, or location changed).
 /// Returns `(WeatherSnapshot, daily_fetched)`.
@@ -26,10 +80,7 @@ pub fn fetch_weather(
     is_imperial: bool,
     cached_daily: Option<CachedDaily>,
 ) -> Result<(WeatherSnapshot, bool), WeatherError> {
-    let api_key = std::env::var("CLIM8_GOOGLE_WEATHER_API_KEY")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let api_key = resolve_api_key();
     if api_key.is_empty() {
         return Err(WeatherError::MissingApiKey(
             "Set CLIM8_GOOGLE_WEATHER_API_KEY and restart Clim8.".into(),
