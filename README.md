@@ -1,4 +1,4 @@
-# clim8 for Windows (`v2.1.2`)
+# clim8 for Windows (`v2.1.3`)
 
 An ultra-lightweight native Windows system-tray weather card written in **Rust** (`Win32` + `Direct2D` + `DirectWrite` + `WIC` + `WinHTTP` + `WinRT Geolocation`), powered by the [Google Weather API](https://developers.google.com/maps/documentation/weather).
 
@@ -25,11 +25,11 @@ Zero external runtimes, zero WebView/Chromium overhead, and a self-contained foo
 
 ## Quick Install (Windows x64)
 
-Download **`Clim8-Setup-v2.1.2.exe`** (or the standalone portable **`Clim8.exe`**) from the [Releases](https://github.com/GreenDiary/clim8/releases) page. No runtime needs to be installed and no administrator privileges are required.
+Download **`Clim8-Setup-v2.1.3.exe`** (or the standalone portable **`Clim8.exe`**) from the [Releases](https://github.com/GreenDiary/clim8/releases) page. No runtime needs to be installed and no administrator privileges are required.
 
 - **Install location**: `%LOCALAPPDATA%\Programs\Clim8` with a Start Menu shortcut and optional Desktop shortcut.
 - **API key page**: Paste your Google Weather API key during setup to save it to your Windows account as `CLIM8_GOOGLE_WEATHER_API_KEY`.
-- **Silent install**: Run `Clim8-Setup-v2.1.2.exe /S`.
+- **Silent install**: Run `Clim8-Setup-v2.1.3.exe /S`.
 - **Clean upgrades & uninstall**: Automatically stops any running tray instance before upgrading or uninstalling, removes the Windows startup entry on uninstall, and asks before deleting `%LOCALAPPDATA%\Clim8`.
 
 ## API Key Setup
@@ -70,6 +70,13 @@ cargo build --release --target x86_64-pc-windows-msvc
 The stripped, LTO-optimized executable is built at `target\x86_64-pc-windows-msvc\release\Clim8.exe`. Pushing a `v*` tag triggers `.github/workflows/release.yml` to compile `Clim8.exe`, build the NSIS installer, and publish a GitHub Release automatically.
 
 ## Changelog
+
+### `v2.1.3`
+- **Fixed close-and-reopen RAM jump (24 MB → ~5–6 MB)**:
+  - Switched `LayeredSurface` from `D2D1_RENDER_TARGET_TYPE_DEFAULT` to `D2D1_RENDER_TARGET_TYPE_SOFTWARE` so Direct2D never loads GPU/D3D11 driver contexts for the static weather card.
+  - Stopped destroying and recreating `ID2D1Factory`/`IDWriteFactory` on every close/reopen (avoiding Direct2D/DirectWrite heap churn).
+  - Released `IWICImagingFactory` immediately after icon decoding instead of holding it open per window.
+  - Trimmed the Windows working set right after initial card, settings, and tray menu paint so cached reopens (`< 10 min`) stay flat at ~5–6 MB instead of holding ~24 MB of startup pages.
 
 ### `v2.1.2`
 - **Glanceable temperature hierarchy**: Enlarged the current temperature (`29px` Bold) and placed it first beside a smaller weather condition label (`14.5px`) so peripheral vision catches the temperature immediately.

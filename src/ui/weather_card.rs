@@ -78,7 +78,6 @@ struct WeatherCardState {
     dwrite: IDWriteFactory,
     // Keep bitmap_cache before surface so ID2D1Bitmaps drop before ID2D1DCRenderTarget.
     bitmap_cache: HashMap<String, ID2D1Bitmap>,
-    wic: Option<IWICImagingFactory>,
     surface: Option<LayeredSurface>,
     settings: AppSettings,
     status_override: Option<String>,
@@ -234,7 +233,6 @@ pub fn show_weather_window(
             d2d,
             dwrite,
             bitmap_cache: HashMap::new(),
-            wic: create_wic_factory(),
             surface: None,
             settings: settings.clone(),
             status_override: None,
@@ -263,6 +261,7 @@ pub fn show_weather_window(
         paint_card(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        crate::ui::trim_working_set();
         Some(hwnd)
     }
 }
@@ -302,7 +301,7 @@ pub fn window_position(hwnd: HWND) -> Option<(i32, i32)> {
 
 fn draw_weather_icon(
     rt: &ID2D1RenderTarget,
-    wic: Option<&IWICImagingFactory>,
+    wic: &mut Option<IWICImagingFactory>,
     cache: &mut HashMap<String, ID2D1Bitmap>,
     icon_base_uri: &str,
     dark_mode: bool,
@@ -312,7 +311,10 @@ fn draw_weather_icon(
     if !icon_base_uri.is_empty() {
         let key = format!("{icon_base_uri}|{dark_mode}|{is_night}");
         if !cache.contains_key(&key) {
-            if let Some(factory) = wic {
+            if wic.is_none() {
+                *wic = create_wic_factory();
+            }
+            if let Some(ref factory) = *wic {
                 if let Some(bmp) =
                     load_cached_weather_icon(factory, rt, icon_base_uri, dark_mode, is_night)
                 {
@@ -455,7 +457,7 @@ fn paint_card(hwnd: HWND) {
 
         let pal = ThemePalette::for_mode(st.settings.is_dark_mode);
         let dwrite = &st.dwrite;
-        let wic = st.wic.as_ref();
+        let mut wic: Option<IWICImagingFactory> = None;
         let bitmap_cache = &mut st.bitmap_cache;
         let settings = &st.settings;
         let status_override = &st.status_override;
@@ -565,7 +567,7 @@ fn paint_card(hwnd: HWND) {
                 .unwrap_or(false);
             draw_weather_icon(
                 rt,
-                wic,
+                &mut wic,
                 bitmap_cache,
                 hero_icon,
                 settings.is_dark_mode,
@@ -829,7 +831,7 @@ fn paint_card(hwnd: HWND) {
 
                         draw_weather_icon(
                             rt,
-                            wic,
+                            &mut wic,
                             bitmap_cache,
                             &day.icon_base_uri,
                             settings.is_dark_mode,

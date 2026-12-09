@@ -111,8 +111,6 @@ impl AppController {
             && self.settings_hwnd.is_none()
             && self.menu_hwnd.is_none()
         {
-            self.d2d = None;
-            self.dwrite = None;
             unsafe {
                 CoFreeUnusedLibraries();
             }

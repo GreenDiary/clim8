@@ -61,7 +61,6 @@ struct SettingsState {
     dwrite: IDWriteFactory,
     // Keep icon bitmaps before surface so ID2D1Bitmaps drop before ID2D1DCRenderTarget.
     icon_bitmaps: [Option<ID2D1Bitmap>; 4],
-    wic: Option<IWICImagingFactory>,
     surface: Option<LayeredSurface>,
     city: String,
     is_imperial: bool,
@@ -143,7 +142,6 @@ pub fn show_settings_window(
             d2d,
             dwrite,
             icon_bitmaps: [None, None, None, None],
-            wic: create_wic_factory(),
             surface: None,
             city: settings.city.clone(),
             is_imperial: settings.is_imperial,
@@ -166,6 +164,7 @@ pub fn show_settings_window(
         paint_settings(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        crate::ui::trim_working_set();
         Some(hwnd)
     }
 }
@@ -239,7 +238,7 @@ fn paint_settings(hwnd: HWND) {
 
         let pal = ThemePalette::for_mode(st.is_dark_mode);
         let dwrite = &st.dwrite;
-        let wic = st.wic.as_ref();
+        let mut wic: Option<IWICImagingFactory> = None;
         let icon_bitmaps = &mut st.icon_bitmaps;
         let city = &st.city;
         let is_imperial = st.is_imperial;
@@ -337,7 +336,10 @@ fn paint_settings(hwnd: HWND) {
                 }
                 if let Some((slot, bytes)) = icon_spec {
                     if icon_bitmaps[*slot].is_none() {
-                        if let Some(factory) = wic {
+                        if wic.is_none() {
+                            wic = create_wic_factory();
+                        }
+                        if let Some(ref factory) = wic {
                             icon_bitmaps[*slot] = load_png_bitmap(factory, rt, bytes);
                         }
                     }

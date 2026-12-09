@@ -116,6 +116,7 @@ pub fn show_tray_menu(
         paint_menu(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        crate::ui::trim_working_set();
         Some(hwnd)
     }
 }
