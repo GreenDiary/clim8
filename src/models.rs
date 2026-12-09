@@ -21,6 +21,10 @@ pub struct AppSettings {
     pub cached_weather: Option<WeatherSnapshot>,
     #[serde(default)]
     pub cached_weather_at: Option<String>,
+    #[serde(default)]
+    pub cached_daily_at: Option<String>,
+    #[serde(default)]
+    pub cached_daily_date: Option<String>,
 }
 
 fn default_city() -> String {
@@ -43,6 +47,8 @@ impl Default for AppSettings {
             start_with_windows: true,
             cached_weather: None,
             cached_weather_at: None,
+            cached_daily_at: None,
+            cached_daily_date: None,
         }
     }
 }

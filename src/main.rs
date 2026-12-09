@@ -203,7 +203,7 @@ impl AppController {
             .cached_daily_at
             .as_deref()
             .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())?;
-        if (OffsetDateTime::now_utc() - daily_at).whole_hours() >= 12 {
+        if (OffsetDateTime::now_utc() - daily_at).whole_minutes() >= 12 * 60 {
             return None;
         }
         Some(CachedDaily {

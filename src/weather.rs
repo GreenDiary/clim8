@@ -1,5 +1,5 @@
 use crate::http;
-use crate::models::{CurrentConditions, DailyForecast, WeatherSnapshot};
+use crate::models::{convert_temperature, CurrentConditions, DailyForecast, WeatherSnapshot};
 use serde_json::Value;
 use std::thread;
 
@@ -9,11 +9,23 @@ pub enum WeatherError {
     Network(String),
 }
 
+#[derive(Debug, Clone)]
+pub struct CachedDaily {
+    pub is_imperial: bool,
+    pub sunrise_time: String,
+    pub sunset_time: String,
+    pub days: Vec<DailyForecast>,
+}
+
+/// Fetches live current conditions, and only calls `forecast/days:lookup` when
+/// `cached_daily` is `None` (expired after 12h, date changed, or location changed).
+/// Returns `(WeatherSnapshot, daily_fetched)`.
 pub fn fetch_weather(
     latitude: f64,
     longitude: f64,
     is_imperial: bool,
-) -> Result<WeatherSnapshot, WeatherError> {
+    cached_daily: Option<CachedDaily>,
+) -> Result<(WeatherSnapshot, bool), WeatherError> {
     let api_key = std::env::var("CLIM8_GOOGLE_WEATHER_API_KEY")
         .unwrap_or_default()
         .trim()
@@ -31,20 +43,28 @@ pub fn fetch_weather(
 
     let url_current =
         format!("https://weather.googleapis.com/v1/currentConditions:lookup?{shared}");
-    let url_days =
-        format!("https://weather.googleapis.com/v1/forecast/days:lookup?{shared}&days=7&pageSize=7");
 
-    let key1 = api_key.clone();
-    let h_current = thread::spawn(move || fetch_json(&url_current, &key1));
-    let key2 = api_key;
-    let h_days = thread::spawn(move || fetch_json(&url_days, &key2));
+    let (current_root, days_root_opt) = if cached_daily.is_some() {
+        // 1 API call only: live currentConditions:lookup
+        (fetch_json(&url_current, &api_key)?, None)
+    } else {
+        // 2 concurrent API calls: currentConditions:lookup + 7-day forecast/days:lookup
+        let url_days = format!(
+            "https://weather.googleapis.com/v1/forecast/days:lookup?{shared}&days=7&pageSize=7"
+        );
+        let key1 = api_key.clone();
+        let h_current = thread::spawn(move || fetch_json(&url_current, &key1));
+        let key2 = api_key;
+        let h_days = thread::spawn(move || fetch_json(&url_days, &key2));
 
-    let current_root = h_current
-        .join()
-        .map_err(|_| WeatherError::Network("Current conditions thread panicked".into()))??;
-    let days_root = h_days
-        .join()
-        .map_err(|_| WeatherError::Network("Daily forecast thread panicked".into()))??;
+        let current_root = h_current
+            .join()
+            .map_err(|_| WeatherError::Network("Current conditions thread panicked".into()))??;
+        let days_root = h_days
+            .join()
+            .map_err(|_| WeatherError::Network("Daily forecast thread panicked".into()))??;
+        (current_root, Some(days_root))
+    };
 
     let (curr_type, curr_desc, curr_icon) = parse_condition(&current_root);
     let humidity = current_root
@@ -64,34 +84,74 @@ pub fn fetch_weather(
         .and_then(|v| v.as_i64())
         .unwrap_or(-1) as i32;
 
-    let forecast_days_arr = days_root
-        .get("forecastDays")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let current_temp = get_degrees(&current_root, "temperature", 0.0);
 
-    let mut sunrise_time = String::new();
-    let mut sunset_time = String::new();
-    if let Some(today_json) = forecast_days_arr.first() {
-        if let Some(sun) = today_json.get("sunEvents") {
-            sunrise_time = get_str(sun, "sunriseTime");
-            sunset_time = get_str(sun, "sunsetTime");
+    let (sunrise_time, sunset_time, days, daily_fetched) = if let Some(days_root) = days_root_opt {
+        let forecast_days_arr = days_root
+            .get("forecastDays")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut sunrise_time = String::new();
+        let mut sunset_time = String::new();
+        if let Some(today_json) = forecast_days_arr.first() {
+            if let Some(sun) = today_json.get("sunEvents") {
+                sunrise_time = get_str(sun, "sunriseTime");
+                sunset_time = get_str(sun, "sunsetTime");
+            }
+            if rain_probability < 0 {
+                rain_probability = today_json
+                    .get("daytimeForecast")
+                    .and_then(|d| d.get("precipitation"))
+                    .and_then(|p| p.get("probability"))
+                    .and_then(|p| p.get("percent"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32;
+            }
         }
-        if rain_probability < 0 {
-            rain_probability = today_json
-                .get("daytimeForecast")
-                .and_then(|d| d.get("precipitation"))
-                .and_then(|p| p.get("probability"))
-                .and_then(|p| p.get("percent"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0) as i32;
-        }
-    }
+
+        let days: Vec<DailyForecast> = forecast_days_arr
+            .iter()
+            .take(7)
+            .map(|day| {
+                let cond_src = day
+                    .get("daytimeForecast")
+                    .or_else(|| day.get("fullDayForecast"))
+                    .or_else(|| day.get("nighttimeForecast"))
+                    .unwrap_or(day);
+                let (wtype, _, icon) = parse_condition(cond_src);
+                DailyForecast {
+                    date: parse_display_date(day),
+                    weather_type: wtype,
+                    high: get_degrees(day, "maxTemperature", current_temp),
+                    low: get_degrees(day, "minTemperature", current_temp),
+                    icon_base_uri: icon,
+                }
+            })
+            .collect();
+
+        (sunrise_time, sunset_time, days, true)
+    } else if let Some(daily) = cached_daily {
+        // Reuse cached 7-day forecast & sunrise/sunset, normalizing units if needed.
+        let days: Vec<DailyForecast> = daily
+            .days
+            .into_iter()
+            .map(|mut d| {
+                d.high = convert_temperature(d.high, daily.is_imperial, is_imperial);
+                d.low = convert_temperature(d.low, daily.is_imperial, is_imperial);
+                d
+            })
+            .collect();
+        (daily.sunrise_time, daily.sunset_time, days, false)
+    } else {
+        (String::new(), String::new(), Vec::new(), false)
+    };
+
     if rain_probability < 0 {
         rain_probability = 0;
     }
 
-    let current_temp = get_degrees(&current_root, "temperature", 0.0);
     let current = CurrentConditions {
         time: get_str(&current_root, "currentTime"),
         temperature: current_temp,
@@ -104,33 +164,16 @@ pub fn fetch_weather(
         rain_probability,
     };
 
-    let days: Vec<DailyForecast> = forecast_days_arr
-        .iter()
-        .take(7)
-        .map(|day| {
-            let cond_src = day
-                .get("daytimeForecast")
-                .or_else(|| day.get("fullDayForecast"))
-                .or_else(|| day.get("nighttimeForecast"))
-                .unwrap_or(day);
-            let (wtype, _, icon) = parse_condition(cond_src);
-            DailyForecast {
-                date: parse_display_date(day),
-                weather_type: wtype,
-                high: get_degrees(day, "maxTemperature", current_temp),
-                low: get_degrees(day, "minTemperature", current_temp),
-                icon_base_uri: icon,
-            }
-        })
-        .collect();
-
-    Ok(WeatherSnapshot {
-        is_imperial,
-        current,
-        sunrise_time,
-        sunset_time,
-        days,
-    })
+    Ok((
+        WeatherSnapshot {
+            is_imperial,
+            current,
+            sunrise_time,
+            sunset_time,
+            days,
+        },
+        daily_fetched,
+    ))
 }
 
 fn fetch_json(url: &str, api_key: &str) -> Result<Value, WeatherError> {
