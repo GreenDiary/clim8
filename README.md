@@ -1,4 +1,4 @@
-# clim8 for Windows (`v2.1.4`)
+# clim8 for Windows (`v2.1.5`)
 
 An ultra-lightweight native Windows system-tray weather card written in **Rust** (`Win32` + `Direct2D` + `DirectWrite` + `WIC` + `WinHTTP` + `WinRT Geolocation`), powered by the [Google Weather API](https://developers.google.com/maps/documentation/weather).
 
@@ -16,7 +16,7 @@ Zero external runtimes, zero WebView/Chromium overhead, and a self-contained foo
 | :---: | :---: |
 | ![Clim8 Task Manager RAM](assets/screenshots/task-manager-ram.png) | ![Clim8 Packaged Size](assets/screenshots/binary-size.png) |
 
-| Metric | v1.0 (C# / .NET 10 WPF) | v2.1.4 (Native Rust) |
+| Metric | v1.0 (C# / .NET 10 WPF) | v2.1.5 (Native Rust) |
 | --- | --- | --- |
 | **Active RAM** | 50–60 MB | **~5–6 MB** |
 | **Idle CPU** | 0% | **0%** |
@@ -25,11 +25,11 @@ Zero external runtimes, zero WebView/Chromium overhead, and a self-contained foo
 
 ## Quick Install (Windows x64)
 
-Download **`Clim8-Setup-v2.1.4.exe`** (or the standalone portable **`Clim8.exe`**) from the [Releases](https://github.com/GreenDiary/clim8/releases) page. No runtime or administrator privileges required.
+Download **`Clim8-Setup-v2.1.5.exe`** (or the standalone portable **`Clim8.exe`**) from the [Releases](https://github.com/GreenDiary/clim8/releases) page. No runtime or administrator privileges required.
 
 - **Install location**: `%LOCALAPPDATA%\Programs\Clim8` with a Start Menu shortcut and optional Desktop shortcut.
 - **API key page**: Paste your Google Weather API key during setup to save it as `CLIM8_GOOGLE_WEATHER_API_KEY` in your Windows user environment.
-- **Silent install**: Run `Clim8-Setup-v2.1.4.exe /S`.
+- **Silent install**: Run `Clim8-Setup-v2.1.5.exe /S`.
 - **Clean upgrades & uninstall**: Automatically stops any running instance before upgrading or uninstalling, removes the Windows startup entry on uninstall, and asks before deleting `%LOCALAPPDATA%\Clim8`.
 
 ## API Key Setup

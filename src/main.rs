@@ -23,7 +23,7 @@ use crate::ui::tray_menu::{
 };
 use crate::ui::weather_card::{
     show_weather_window, update_weather_window, window_position, WM_CARD_CLOSED, WM_CARD_REFRESH,
-    WM_CARD_TOGGLE_UNITS,
+    WM_CARD_TIMER_TICK, WM_CARD_TOGGLE_UNITS,
 };
 use crate::weather::{CachedDaily, WeatherError};
 use std::sync::{Arc, Mutex};
@@ -66,6 +66,7 @@ struct AppController {
     single_click_pending: bool,
     location_in_progress: bool,
     weather_in_progress: bool,
+    last_refresh_attempt: Option<OffsetDateTime>,
     location_result: Arc<Mutex<Option<(Result<DeviceLocation, LocationError>, bool)>>>,
     weather_result: Arc<Mutex<Option<Result<(WeatherSnapshot, bool), WeatherError>>>>,
 }
@@ -240,6 +241,32 @@ impl AppController {
         }
     }
 
+    fn refresh_if_open_due(&mut self) {
+        if self.weather_in_progress || !self.settings.has_device_location {
+            return;
+        }
+        let now = OffsetDateTime::now_utc();
+        let attempt_cool = self
+            .last_refresh_attempt
+            .map(|t| (now - t).whole_minutes() >= 15)
+            .unwrap_or(true);
+        if !attempt_cool {
+            return;
+        }
+        let daily_valid = self.reusable_daily_cache().is_some();
+        let current_fresh = self
+            .settings
+            .cached_weather_at
+            .as_deref()
+            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+            .map(|ts| (now - ts).whole_minutes() < 15)
+            .unwrap_or(false);
+
+        if !(daily_valid && current_fresh) {
+            self.start_weather_refresh();
+        }
+    }
+
     fn start_location_lookup(&mut self, open_settings_if_denied: bool) {
         if self.location_in_progress {
             return;
@@ -337,6 +364,7 @@ impl AppController {
             return;
         }
         self.weather_in_progress = true;
+        self.last_refresh_attempt = Some(OffsetDateTime::now_utc());
         if let Some(wh) = self.weather_hwnd {
             update_weather_window(wh, &self.settings, Some("Updating weather…".into()));
         }
@@ -522,6 +550,10 @@ unsafe extern "system" fn host_wnd_proc(
             app.start_weather_refresh();
             LRESULT(0)
         }
+        WM_CARD_TIMER_TICK => {
+            app.refresh_if_open_due();
+            LRESULT(0)
+        }
         WM_CARD_TOGGLE_UNITS | WM_SETTINGS_TOGGLE_UNITS => {
             app.toggle_units();
             LRESULT(0)
@@ -623,6 +655,7 @@ fn main() {
             single_click_pending: false,
             location_in_progress: false,
             weather_in_progress: false,
+            last_refresh_attempt: None,
             location_result: Arc::new(Mutex::new(None)),
             weather_result: Arc::new(Mutex::new(None)),
         });

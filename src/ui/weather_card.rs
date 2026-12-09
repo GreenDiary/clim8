@@ -44,9 +44,10 @@ pub const CARD_H_DIP: f32 = 438.0;
 pub const WM_CARD_REFRESH: u32 = WM_APP + 30;
 pub const WM_CARD_TOGGLE_UNITS: u32 = WM_APP + 31;
 pub const WM_CARD_CLOSED: u32 = WM_APP + 32;
+pub const WM_CARD_TIMER_TICK: u32 = WM_APP + 33;
 
 const REFRESH_TIMER_ID: usize = 101;
-const REFRESH_INTERVAL_MS: u32 = 15 * 60 * 1000;
+const REFRESH_CHECK_INTERVAL_MS: u32 = 60 * 1000;
 
 const HEADLINE_X: f32 = 116.0;
 const HEADLINE_MAX_W: f32 = 204.0;
@@ -257,7 +258,7 @@ pub fn show_weather_window(
         };
 
         let _ = SetWindowPos(hwnd, HWND_TOP, x, y, px_w, px_h, SWP_SHOWWINDOW);
-        let _ = SetTimer(hwnd, REFRESH_TIMER_ID, REFRESH_INTERVAL_MS, None);
+        let _ = SetTimer(hwnd, REFRESH_TIMER_ID, REFRESH_CHECK_INTERVAL_MS, None);
         paint_card(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
@@ -995,7 +996,7 @@ unsafe extern "system" fn weather_wnd_proc(
         WM_TIMER if !ptr.is_null() => {
             if wparam.0 == REFRESH_TIMER_ID {
                 let st = &*ptr;
-                let _ = PostMessageW(st.owner, WM_CARD_REFRESH, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(st.owner, WM_CARD_TIMER_TICK, WPARAM(0), LPARAM(0));
             }
             LRESULT(0)
         }
