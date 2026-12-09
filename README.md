@@ -16,13 +16,6 @@ Zero external runtimes, zero WebView/Chromium overhead, and a self-contained foo
 | :---: | :---: |
 | ![Clim8 Task Manager RAM](assets/screenshots/task-manager-ram.png) | ![Clim8 Packaged Size](assets/screenshots/binary-size.png) |
 
-| Metric | v1.0 (C# / .NET 10 WPF) | v2.1.6 (Native Rust) |
-| --- | --- | --- |
-| **Active RAM** | 50–60 MB | **~5–6 MB** |
-| **Idle CPU** | 0% | **0%** |
-| **Packaged Size** | ~200 MB installed (55 MB installer) | **~290 KB** |
-| **API Calls / Refresh** | 3 calls | **1 call** normal (2 calls once / 12h) |
-
 ## Quick Install (Windows x64)
 
 Download **`Clim8-Setup-v2.1.6.exe`** (or the standalone portable **`Clim8.exe`**) from the [Releases](https://github.com/GreenDiary/clim8/releases) page. No runtime or administrator privileges required.
