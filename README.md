@@ -2,7 +2,7 @@
 
 An ultra-lightweight native Windows system-tray weather card written in **Rust** (`Win32` + `Direct2D` + `DirectWrite` + `WIC` + `WinHTTP` + `WinRT Geolocation` + `Native Wi-Fi`), powered by the [Google Weather API](https://developers.google.com/maps/documentation/weather).
 
-Zero external runtimes, zero WebView/Chromium overhead, and a self-contained footprint of **~300 KB** using **~5–6 MB RAM** while active.
+Zero external runtimes, zero WebView/Chromium overhead, and a self-contained footprint of **~300 KB** using **~5–6 MB RAM** while active. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for the full technical design, API caching rules, and engineering reference.
 
 ## Screenshots
 
@@ -61,4 +61,4 @@ Requires the Rust stable toolchain targeting `x86_64-pc-windows-msvc`:
 cargo build --release --target x86_64-pc-windows-msvc
 ```
 
-The stripped, LTO-optimized binary is written to `target\x86_64-pc-windows-msvc\release\Clim8.exe`. See [Releases](https://github.com/GreenDiary/clim8/releases) for version history and release notes.
+The stripped, LTO-optimized binary is written to `target\x86_64-pc-windows-msvc\release\Clim8.exe`. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for engineering details and [Releases](https://github.com/GreenDiary/clim8/releases) for version history.

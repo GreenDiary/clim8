@@ -1,7 +1,45 @@
+# Rust / Cargo build outputs
 /target/
+**/*.rs.bk
+
+# Release & installer outputs
 /dist/
 *.exe
+*.msi
 *.pdb
+SHA256SUMS.txt
+
+# Secrets, API keys & local credentials (never commit)
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*secret*
+*secrets*
+*credential*
+*credentials*
+
+# Local runtime state & updater sidecar files
+settings.json
+settings.json.tmp
+icon-cache/
+*.old
+*.new
 *.tmp
+*.log
+
+# Archives & scratch exports
+*.zip
+*.7z
+*.tar.gz
+
+# OS & editor clutter
 .DS_Store
 Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
