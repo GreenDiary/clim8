@@ -1,6 +1,6 @@
 [package]
 name = "clim8"
-version = "2.1.6"
+version = "2.2.2"
 edition = "2021"
 description = "Ultra-lightweight native Windows tray weather card powered by Google Weather"
 license = "MIT"
@@ -24,6 +24,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_Com",

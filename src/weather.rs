@@ -61,7 +61,7 @@ fn read_user_env_registry(name: windows::core::PCWSTR) -> Option<String> {
     }
 }
 
-fn resolve_api_key() -> String {
+pub fn resolve_api_key() -> String {
     if let Ok(val) = std::env::var("CLIM8_GOOGLE_WEATHER_API_KEY") {
         let trimmed = val.trim();
         if !trimmed.is_empty() {

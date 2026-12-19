@@ -12,6 +12,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub has_device_location: bool,
     #[serde(default)]
+    pub is_custom_location: bool,
+    #[serde(default)]
     pub is_imperial: bool,
     #[serde(default = "default_true")]
     pub is_dark_mode: bool,
@@ -25,6 +27,8 @@ pub struct AppSettings {
     pub cached_daily_at: Option<String>,
     #[serde(default)]
     pub cached_daily_date: Option<String>,
+    #[serde(default)]
+    pub last_update_check_at: Option<String>,
 }
 
 fn default_city() -> String {
@@ -42,6 +46,7 @@ impl Default for AppSettings {
             latitude: 0.0,
             longitude: 0.0,
             has_device_location: false,
+            is_custom_location: false,
             is_imperial: false,
             is_dark_mode: true,
             start_with_windows: true,
@@ -49,6 +54,7 @@ impl Default for AppSettings {
             cached_weather_at: None,
             cached_daily_at: None,
             cached_daily_date: None,
+            last_update_check_at: None,
         }
     }
 }

@@ -3,7 +3,7 @@
 !include "LogicLib.nsh"
 
 !ifndef VERSION
-  !define VERSION "2.0.0"
+  !define VERSION "2.2.2"
 !endif
 
 Name "Clim8 ${VERSION}"

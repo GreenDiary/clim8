@@ -15,6 +15,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify release tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $tagVer = "${{ github.ref_name }}".TrimStart('v')
+          $cargoVer = (Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($tagVer -ne $cargoVer) {
+            Write-Error "Tag version ($tagVer) does not match Cargo.toml version ($cargoVer). Aborting to prevent auto-update loops."
+            exit 1
+          }
+          Write-Host "Verified tag v$tagVer matches Cargo.toml ($cargoVer)."
+
       - name: Install Rust stable (x86_64-pc-windows-msvc)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -38,7 +50,7 @@ jobs:
       - name: Build NSIS installer
         shell: pwsh
         run: |
-          $ver = if ("${{ github.ref_name }}" -match "^v(.+)$") { $Matches[1] } else { "2.1.0" }
+          $ver = if ("${{ github.ref_name }}" -match "^v(.+)$") { $Matches[1] } else { "2.2.2" }
           $nsis = (Get-Command makensis -ErrorAction SilentlyContinue).Source
           if (-not $nsis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
             $nsis = "C:\Program Files (x86)\NSIS\makensis.exe"
@@ -49,6 +61,16 @@ jobs:
           }
           & $nsis /DVERSION="$ver" installer/clim8.nsi
           Get-ChildItem dist | Format-Table Name, @{Label="Size (MB)"; Expression={[math]::Round($_.Length / 1MB, 2)}}
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $lines = Get-ChildItem dist\*.exe | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          $lines | Set-Content -Path dist/SHA256SUMS.txt -Encoding ascii
+          Get-Content dist/SHA256SUMS.txt
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -64,3 +86,4 @@ jobs:
           files: |
             dist/Clim8.exe
             dist/Clim8-Setup-*.exe
+            dist/SHA256SUMS.txt

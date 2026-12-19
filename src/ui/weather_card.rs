@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub const CARD_W_DIP: f32 = 348.0;
 pub const CARD_H_DIP: f32 = 438.0;
 
-pub const WM_CARD_REFRESH: u32 = WM_APP + 30;
+pub const WM_CARD_REFRESH_LOCATION: u32 = WM_APP + 30;
 pub const WM_CARD_TOGGLE_UNITS: u32 = WM_APP + 31;
 pub const WM_CARD_CLOSED: u32 = WM_APP + 32;
 pub const WM_CARD_TIMER_TICK: u32 = WM_APP + 33;
@@ -888,9 +888,12 @@ fn paint_card(hwnd: HWND) {
                 .as_deref()
                 .and_then(format_local_hhmm)
             {
-                format!("Google Weather · {ts}")
+                format!(
+                    "Google Weather · {ts} · v{}",
+                    crate::updater::CURRENT_VERSION
+                )
             } else {
-                "Google Weather".to_string()
+                format!("Google Weather · v{}", crate::updater::CURRENT_VERSION)
             };
             draw_text(
                 rt,
@@ -993,7 +996,7 @@ unsafe extern "system" fn weather_wnd_proc(
                         let _ = DestroyWindow(hwnd);
                     }
                     HitZone::Location => {
-                        let _ = PostMessageW(owner, WM_CARD_REFRESH, WPARAM(0), LPARAM(0));
+                        let _ = PostMessageW(owner, WM_CARD_REFRESH_LOCATION, WPARAM(0), LPARAM(0));
                     }
                     HitZone::ConditionTemp => {
                         let _ = PostMessageW(owner, WM_CARD_TOGGLE_UNITS, WPARAM(0), LPARAM(0));
